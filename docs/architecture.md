@@ -115,3 +115,14 @@ export async function handleWebhook(req: Request, secret: string): Promise<Respo
   return new Response('OK', { status: 200 });
 }
 ```
+
+## SSRF Protection and DNS Rebinding Limitations
+
+RelayForge enforces syntactic URL validation (`validateDestinationUrl` in `src/utils/url-validator.ts`) at both API ingestion and immediately before outbound `fetch()` (including retries and recovered jobs), with `redirect: 'manual'` to prevent 3xx redirect bypasses.
+
+### Residual DNS Rebinding Risk
+- Syntactic URL validation blocks known unsafe literal IPv4/IPv6 ranges, embedded credentials, non-HTTPS schemes, and non-443 ports.
+- However, DNS resolution can change between validation and TCP connection (DNS rebinding / TOCTOU).
+- Cloudflare Workers `fetch()` does not provide a supported connection-pinning mechanism in this architecture.
+- Therefore, **complete DNS-rebinding protection cannot be guaranteed by application-level URL validation alone**.
+- Production deployments requiring stronger guarantees should enforce controlled outbound egress (such as a dedicated egress proxy, Cloudflare Gateway, or firewall policy).

@@ -84,11 +84,12 @@ export class DeliveryService {
       headers['X-RelayForge-Signature'] = signature;
     }
 
+    const targetUrl = urlCheck.canonicalUrl ?? req.destinationUrl;
     const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const startMs = Date.now();
 
     try {
-      const response = await this.fetchFn(req.destinationUrl, {
+      const response = await this.fetchFn(targetUrl, {
         method: 'POST',
         headers,
         body: req.payloadJson,

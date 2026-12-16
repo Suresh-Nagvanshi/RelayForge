@@ -7,6 +7,7 @@ import type { WebhookQueueMessage } from '../services/ingestion.service.js';
 import { decideNextJobState } from '../services/retry.service.js';
 import { decryptSecret } from '../services/signing.service.js';
 import { calculateRetryDelayMs } from '../utils/backoff.js';
+import { validateDestinationUrl } from '../utils/url-validator.js';
 
 const queueMessageSchema = z.object({
   jobId: z.string().min(1),
@@ -72,8 +73,14 @@ export async function handleWebhookQueue(
         continue;
       }
 
+      const urlCheck = validateDestinationUrl(destination.url);
+      if (!urlCheck.valid || !urlCheck.normalizedHostname) {
+        message.ack();
+        continue;
+      }
+
       // Check per-hostname Durable Object rate limiter before creating an attempt (fail closed)
-      const doId = env.RATE_LIMITER.idFromName(destination.normalized_hostname);
+      const doId = env.RATE_LIMITER.idFromName(urlCheck.normalizedHostname);
       const limiter = env.RATE_LIMITER.get(doId);
       const decision = await limiter.consume(now.getTime());
 

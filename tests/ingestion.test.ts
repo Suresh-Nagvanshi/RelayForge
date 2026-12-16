@@ -97,6 +97,9 @@ function createMockDb(destinations: MockDestination[], jobs: MockJob[] = []) {
   } as unknown as D1Database;
 }
 
+const KEY_TENANT_A = 'rf_live_tenant_a_0123456789abcdef0123456789abcdef';
+const KEY_TENANT_B = 'rf_live_tenant_b_0123456789abcdef0123456789abcdef';
+
 function createEnv(
   destinations: MockDestination[],
   jobs: MockJob[] = [],
@@ -104,8 +107,8 @@ function createEnv(
 ): WebhookBindings {
   return {
     API_KEYS: JSON.stringify({
-      key_tenant_a: 'tenant_a',
-      key_tenant_b: 'tenant_b',
+      [KEY_TENANT_A]: 'tenant_a',
+      [KEY_TENANT_B]: 'tenant_b',
     }),
     DB: createMockDb(destinations, jobs),
     WEBHOOK_QUEUE: {
@@ -137,7 +140,7 @@ describe('POST /api/webhooks/dispatch', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: 'Bearer key_tenant_a',
+          Authorization: `Bearer ${KEY_TENANT_A}`,
         },
         body: JSON.stringify({
           destinationUrl: 'https://target-server.com/endpoint',
@@ -166,7 +169,7 @@ describe('POST /api/webhooks/dispatch', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: 'Bearer key_tenant_a',
+          Authorization: `Bearer ${KEY_TENANT_A}`,
         },
         body: JSON.stringify({
           destinationUrl: 'http://127.0.0.1/internal',
@@ -204,7 +207,7 @@ describe('POST /api/webhooks/dispatch', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-API-Key': 'wrong_key',
+          'X-API-Key': 'wrong_key_0123456789abcdef0123456789abcdef',
         },
         body: JSON.stringify({
           destinationUrl: 'https://target-server.com/endpoint',
@@ -226,7 +229,7 @@ describe('POST /api/webhooks/dispatch', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: 'Bearer key_tenant_b',
+          Authorization: `Bearer ${KEY_TENANT_B}`,
         },
         body: JSON.stringify({
           destinationUrl: 'https://target-server.com/endpoint',
@@ -252,7 +255,7 @@ describe('POST /api/webhooks/dispatch', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: 'Bearer key_tenant_a',
+          Authorization: `Bearer ${KEY_TENANT_A}`,
         },
         body: JSON.stringify({
           destinationUrl: 'https://target-server.com/endpoint',
@@ -266,5 +269,119 @@ describe('POST /api/webhooks/dispatch', () => {
     expect(res.status).toBe(503);
     expect(jobs).toHaveLength(1);
     expect(jobs[0].queue_published_at).toBeNull();
+  });
+
+  it('returns HTTP 500 for missing, empty, malformed, short, or duplicate API_KEYS config', async () => {
+    const badConfigs = [
+      undefined,
+      '',
+      '{bad json',
+      '{"":"tenant_a"}',
+      '{"short_key":"tenant_a"}',
+      `{"${KEY_TENANT_A}":""}`,
+      `{"${KEY_TENANT_A}":"tenant_a","${KEY_TENANT_A}":"tenant_b"}`,
+      `${KEY_TENANT_A}:tenant_a,${KEY_TENANT_A}:tenant_b`,
+    ];
+
+    for (const apiKeys of badConfigs) {
+      const env = createEnv(destinations);
+      env.API_KEYS = apiKeys;
+      const res = await app.request(
+        '/api/webhooks/dispatch',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${KEY_TENANT_A}`,
+          },
+          body: JSON.stringify({
+            destinationUrl: 'https://target-server.com/endpoint',
+            eventId: 'evt_cfg',
+            payload: {},
+          }),
+        },
+        env,
+      );
+      expect(res.status).toBe(500);
+      expect(env.WEBHOOK_QUEUE.send).not.toHaveBeenCalled();
+    }
+  });
+
+  it('supports lowercase bearer, matching dual headers, and rejects malformed/conflicting headers', async () => {
+    const env = createEnv(destinations, []);
+
+    const lowerRes = await app.request(
+      '/api/webhooks/dispatch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `bearer ${KEY_TENANT_A}`,
+        },
+        body: JSON.stringify({
+          destinationUrl: 'https://target-server.com/endpoint',
+          eventId: 'evt_lower',
+          payload: {},
+        }),
+      },
+      env,
+    );
+    expect(lowerRes.status).toBe(202);
+
+    const matchingRes = await app.request(
+      '/api/webhooks/dispatch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${KEY_TENANT_A}`,
+          'X-API-Key': KEY_TENANT_A,
+        },
+        body: JSON.stringify({
+          destinationUrl: 'https://target-server.com/endpoint',
+          eventId: 'evt_match',
+          payload: {},
+        }),
+      },
+      env,
+    );
+    expect(matchingRes.status).toBe(202);
+
+    const conflictRes = await app.request(
+      '/api/webhooks/dispatch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${KEY_TENANT_A}`,
+          'X-API-Key': KEY_TENANT_B,
+        },
+        body: JSON.stringify({
+          destinationUrl: 'https://target-server.com/endpoint',
+          eventId: 'evt_conflict',
+          payload: {},
+        }),
+      },
+      env,
+    );
+    expect(conflictRes.status).toBe(401);
+
+    const malformedRes = await app.request(
+      '/api/webhooks/dispatch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Basic ${KEY_TENANT_A}`,
+        },
+        body: JSON.stringify({
+          destinationUrl: 'https://target-server.com/endpoint',
+          eventId: 'evt_malformed',
+          payload: {},
+        }),
+      },
+      env,
+    );
+    expect(malformedRes.status).toBe(401);
   });
 });
