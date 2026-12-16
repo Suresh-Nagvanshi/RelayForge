@@ -114,6 +114,12 @@ function createStatefulMockDb(
             (j) => j.id === jobId && j.status === 'processing' && j.lock_owner === lockOwner,
           );
           if (!job) return { meta: { changes: 0 } };
+          const duplicate = attempts.some(
+            (a) => a.job_id === job.id && a.attempt_number === job.attempt_count,
+          );
+          if (duplicate) {
+            throw new Error('UNIQUE constraint failed: delivery_attempts.job_id, delivery_attempts.attempt_number');
+          }
           attempts.push({
             id: attemptId,
             job_id: job.id,
@@ -711,5 +717,126 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('19. HTTP 500 followed by HTTP 200 succeeds on attempt 2', async () => {
+    const jobs = [makeJob({ attempt_count: 0, max_attempts: 4 })];
+    const attempts: MockAttempt[] = [];
+    const db = createStatefulMockDb([baseDest], jobs, attempts);
+    const queueSend = vi.fn(async () => {});
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('err', { status: 500 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }));
+    const deliveryService = new DeliveryService(fetchMock as unknown as typeof fetch);
+    const env = {
+      DB: db,
+      WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+    } as WebhookBindings;
+
+    // Attempt 1 -> 500 -> retrying (2s)
+    const batch1 = makeBatch([{ jobId: 'job_1' }]);
+    await handleWebhookQueue(batch1.batch, env, deliveryService);
+
+    expect(jobs[0].status).toBe('retrying');
+    expect(jobs[0].attempt_count).toBe(1);
+    expect(attempts[0].attempt_number).toBe(1);
+    expect(attempts[0].status).toBe('failed');
+    expect(attempts[0].http_status).toBe(500);
+    expect(queueSend).toHaveBeenCalledWith({ jobId: 'job_1' }, { delaySeconds: 2 });
+
+    // Simulate delay elapsed
+    jobs[0].next_retry_at = '2026-01-01T00:00:00.000Z';
+
+    // Attempt 2 -> 200 -> success
+    const batch2 = makeBatch([{ jobId: 'job_1' }]);
+    await handleWebhookQueue(batch2.batch, env, deliveryService);
+
+    expect(jobs[0].status).toBe('success');
+    expect(jobs[0].attempt_count).toBe(2);
+    expect(jobs[0].last_http_status).toBe(200);
+    expect(jobs[0].completed_at).not.toBeNull();
+    expect(attempts).toHaveLength(2);
+    expect(attempts.map((a) => a.attempt_number)).toEqual([1, 2]);
+    expect(attempts[1].status).toBe('success');
+    expect(attempts[1].http_status).toBe(200);
+    expect(queueSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('20. network error -> HTTP 408 -> HTTP 200 succeeds on attempt 3', async () => {
+    const jobs = [makeJob({ attempt_count: 0, max_attempts: 4 })];
+    const attempts: MockAttempt[] = [];
+    const db = createStatefulMockDb([baseDest], jobs, attempts);
+    const queueSend = vi.fn(async () => {});
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Network connection failed'))
+      .mockResolvedValueOnce(new Response('timeout', { status: 408 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }));
+    const deliveryService = new DeliveryService(fetchMock as unknown as typeof fetch);
+    const env = {
+      DB: db,
+      WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+    } as WebhookBindings;
+
+    // Attempt 1 -> network error -> retrying (2s)
+    await handleWebhookQueue(makeBatch([{ jobId: 'job_1' }]).batch, env, deliveryService);
+    expect(attempts[0].status).toBe('unknown');
+    expect(attempts[0].http_status).toBeNull();
+    expect(queueSend).toHaveBeenNthCalledWith(1, { jobId: 'job_1' }, { delaySeconds: 2 });
+
+    // Attempt 2 -> 408 -> retrying (4s)
+    jobs[0].next_retry_at = '2026-01-01T00:00:00.000Z';
+    await handleWebhookQueue(makeBatch([{ jobId: 'job_1' }]).batch, env, deliveryService);
+    expect(attempts[1].status).toBe('timeout');
+    expect(attempts[1].http_status).toBe(408);
+    expect(queueSend).toHaveBeenNthCalledWith(2, { jobId: 'job_1' }, { delaySeconds: 4 });
+
+    // Attempt 3 -> 200 -> success
+    jobs[0].next_retry_at = '2026-01-01T00:00:00.000Z';
+    await handleWebhookQueue(makeBatch([{ jobId: 'job_1' }]).batch, env, deliveryService);
+    expect(attempts).toHaveLength(3);
+    expect(attempts.map((a) => a.attempt_number)).toEqual([1, 2, 3]);
+    expect(attempts[2].status).toBe('success');
+    expect(attempts[2].http_status).toBe(200);
+    expect(jobs[0].status).toBe('success');
+    expect(jobs[0].attempt_count).toBe(3);
+    expect(jobs[0].last_http_status).toBe(200);
+    expect(jobs[0].completed_at).not.toBeNull();
+    expect(queueSend).toHaveBeenCalledTimes(2);
+  });
+
+  it('21. four consecutive HTTP 500 responses transition job to dead_letter', async () => {
+    const jobs = [makeJob({ attempt_count: 0, max_attempts: 4 })];
+    const attempts: MockAttempt[] = [];
+    const db = createStatefulMockDb([baseDest], jobs, attempts);
+    const queueSend = vi.fn(async () => {});
+    const fetchMock = vi.fn(async () => new Response('err', { status: 500 }));
+    const deliveryService = new DeliveryService(fetchMock as unknown as typeof fetch);
+    const env = {
+      DB: db,
+      WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+    } as WebhookBindings;
+
+    for (let i = 0; i < 4; i++) {
+      if (i > 0) {
+        jobs[0].next_retry_at = '2026-01-01T00:00:00.000Z';
+      }
+      await handleWebhookQueue(makeBatch([{ jobId: 'job_1' }]).batch, env, deliveryService);
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(attempts).toHaveLength(4);
+    expect(attempts.map((a) => a.attempt_number)).toEqual([1, 2, 3, 4]);
+    for (const att of attempts) {
+      expect(att.status).toBe('failed');
+      expect(att.http_status).toBe(500);
+    }
+    expect(jobs[0].attempt_count).toBe(4);
+    expect(jobs[0].status).toBe('dead_letter');
+    expect(jobs[0].last_http_status).toBe(500);
+    expect(jobs[0].last_error).toBe('HTTP 500');
+    expect(jobs[0].completed_at).not.toBeNull();
+    expect(queueSend).toHaveBeenCalledTimes(3);
   });
 });
