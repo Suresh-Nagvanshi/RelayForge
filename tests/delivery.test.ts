@@ -3,6 +3,7 @@ import { JobsRepository } from '../src/repositories/jobs.repository.js';
 import type { WebhookBindings } from '../src/routes/webhook.routes.js';
 import { DeliveryService } from '../src/services/delivery.service.js';
 import type { WebhookQueueMessage } from '../src/services/ingestion.service.js';
+import * as backoff from '../src/utils/backoff.js';
 import { handleWebhookQueue } from '../src/workers/webhook.consumer.js';
 
 interface MockDestination {
@@ -82,7 +83,8 @@ function createStatefulMockDb(
           if (options.failOnClaim) {
             throw new Error('D1 connection error');
           }
-          const [lockedAt, leaseExpiresAt, lockOwner, updatedAt, jobId] = bound as [
+          const [lockedAt, leaseExpiresAt, lockOwner, updatedAt, jobId, nowCheck] = bound as [
+            string,
             string,
             string,
             string,
@@ -90,7 +92,12 @@ function createStatefulMockDb(
             string,
           ];
           const job = jobs.find(
-            (j) => j.id === jobId && (j.status === 'queued' || j.status === 'retrying'),
+            (j) =>
+              j.id === jobId &&
+              j.attempt_count < j.max_attempts &&
+              (j.status === 'queued' ||
+                (j.status === 'retrying' &&
+                  (j.next_retry_at === null || j.next_retry_at === undefined || j.next_retry_at <= nowCheck))),
           );
           if (!job) return { meta: { changes: 0 } };
           job.status = 'processing';
@@ -646,5 +653,63 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     expect(queueSend).not.toHaveBeenCalled();
     expect(messages[0].ack).not.toHaveBeenCalled();
     expect(messages[0].retry).toHaveBeenCalledTimes(1);
+  });
+
+  it('17. early duplicate retrying message before next_retry_at is rejected without delivery', async () => {
+    const jobs = [
+      makeJob({
+        status: 'retrying',
+        next_retry_at: '2099-01-01T00:00:00.000Z',
+        attempt_count: 1,
+        max_attempts: 4,
+      }),
+    ];
+    const attempts: MockAttempt[] = [];
+    const db = createStatefulMockDb([baseDest], jobs, attempts);
+    const fetchMock = vi.fn();
+    const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+
+    await handleWebhookQueue(
+      batch,
+      { DB: db } as WebhookBindings,
+      new DeliveryService(fetchMock as unknown as typeof fetch),
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(attempts).toHaveLength(0);
+    expect(jobs[0].status).toBe('retrying');
+    expect(jobs[0].attempt_count).toBe(1);
+    expect(messages[0].ack).toHaveBeenCalledTimes(1);
+    expect(messages[0].retry).not.toHaveBeenCalled();
+  });
+
+  it('18. invalid delaySeconds (> 86400) skips delayed queue publish and preserves retrying state', async () => {
+    const spy = vi.spyOn(backoff, 'calculateRetryDelayMs').mockReturnValueOnce(90_000_000);
+    try {
+      const jobs = [makeJob()];
+      const attempts: MockAttempt[] = [];
+      const db = createStatefulMockDb([baseDest], jobs, attempts);
+      const queueSend = vi.fn(async () => {});
+      const fetchMock = vi.fn(async () => new Response('err', { status: 503 }));
+      const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+
+      await handleWebhookQueue(
+        batch,
+        {
+          DB: db,
+          WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+        } as WebhookBindings,
+        new DeliveryService(fetchMock as unknown as typeof fetch),
+      );
+
+      expect(queueSend).not.toHaveBeenCalled();
+      expect(jobs[0].status).toBe('retrying');
+      expect(jobs[0].next_retry_at).toBeTruthy();
+      expect(attempts).toHaveLength(1);
+      expect(messages[0].ack).toHaveBeenCalledTimes(1);
+      expect(messages[0].retry).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
