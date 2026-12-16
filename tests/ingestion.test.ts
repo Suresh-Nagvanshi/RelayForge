@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import app from '../src/index.js';
+import { app } from '../src/index.js';
 import type { WebhookBindings } from '../src/routes/webhook.routes.js';
 
 interface MockDestination {

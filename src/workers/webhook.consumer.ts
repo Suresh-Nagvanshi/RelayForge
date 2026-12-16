@@ -1,0 +1,117 @@
+import { z } from 'zod';
+import { AttemptsRepository } from '../repositories/attempts.repository.js';
+import { JobsRepository } from '../repositories/jobs.repository.js';
+import type { WebhookBindings } from '../routes/webhook.routes.js';
+import { DeliveryService } from '../services/delivery.service.js';
+import type { WebhookQueueMessage } from '../services/ingestion.service.js';
+
+const queueMessageSchema = z.object({
+  jobId: z.string().min(1),
+});
+
+const TERMINAL_STATUSES = new Set(['success', 'failed', 'dead_letter']);
+const LEASE_DURATION_MS = 30_000;
+
+export async function handleWebhookQueue(
+  batch: MessageBatch<WebhookQueueMessage>,
+  env: WebhookBindings,
+  deliveryService: DeliveryService = new DeliveryService(),
+): Promise<void> {
+  const jobsRepo = new JobsRepository(env.DB);
+  const attemptsRepo = new AttemptsRepository(env.DB);
+
+  for (const message of batch.messages) {
+    const parsed = queueMessageSchema.safeParse(message.body);
+    if (!parsed.success) {
+      message.ack();
+      continue;
+    }
+
+    const { jobId } = parsed.data;
+
+    try {
+      const job = await jobsRepo.findJobById(jobId);
+      if (!job) {
+        message.ack();
+        continue;
+      }
+
+      if (TERMINAL_STATUSES.has(job.status)) {
+        message.ack();
+        continue;
+      }
+
+      const destination = await jobsRepo.findDestinationByIdAndTenant(
+        job.destination_id,
+        job.tenant_id,
+      );
+      if (!destination || destination.is_active !== 1) {
+        message.ack();
+        continue;
+      }
+
+      const lockOwner = crypto.randomUUID();
+      const attemptId = crypto.randomUUID();
+      const now = new Date();
+      const lockedAt = now.toISOString();
+      const leaseExpiresAt = new Date(now.getTime() + LEASE_DURATION_MS).toISOString();
+
+      const claimed = await jobsRepo.claimJobAndCreateAttempt({
+        jobId: job.id,
+        attemptId,
+        lockOwner,
+        lockedAt,
+        leaseExpiresAt,
+      });
+
+      if (!claimed) {
+        message.ack();
+        continue;
+      }
+
+      const startedAt = new Date().toISOString();
+      await attemptsRepo.markInProgress(attemptId, startedAt);
+
+      const result = await deliveryService.deliver({
+        attemptId,
+        destinationUrl: destination.url,
+        eventId: job.event_id,
+        eventType: job.event_type,
+        payloadJson: job.payload_json,
+      });
+
+      const completedAt = new Date().toISOString();
+      await attemptsRepo.completeAttempt({
+        attemptId,
+        status: result.status,
+        httpStatus: result.httpStatus,
+        responseBodySnippet: result.responseBodySnippet,
+        errorMessage: result.errorMessage,
+        completedAt,
+        durationMs: result.durationMs,
+      });
+
+      if (result.status === 'success') {
+        await jobsRepo.finalizeJobSuccess({
+          jobId: job.id,
+          lockOwner,
+          httpStatus: result.httpStatus ?? 200,
+          completedAt,
+        });
+      } else {
+        await jobsRepo.finalizeJobFailure({
+          jobId: job.id,
+          lockOwner,
+          httpStatus: result.httpStatus,
+          errorMessage: result.errorMessage ?? 'Delivery failed',
+          completedAt,
+        });
+      }
+
+      message.ack();
+    } catch {
+      // Do not ack on database/infrastructure failure so state is not lost
+      message.retry();
+    }
+  }
+}
