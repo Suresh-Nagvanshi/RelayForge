@@ -1,0 +1,4 @@
+# Local Cloudflare Workers secrets for `wrangler dev`
+# Copy to `.dev.vars` and replace with local-only values (never commit `.dev.vars`)
+API_KEYS={"replace_with_local_api_key":"tenant_default"}
+SIGNING_MASTER_KEY=replace_with_32_byte_master_key
