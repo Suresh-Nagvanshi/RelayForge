@@ -12,8 +12,18 @@ export interface WebhookJobRecord {
   tenant_id: string;
   destination_id: string;
   event_id: string;
+  event_type: string;
+  payload_json: string;
   status: string;
+  attempt_count: number;
+  max_attempts: number;
+  locked_at: string | null;
+  lease_expires_at: string | null;
+  lock_owner: string | null;
+  last_http_status: number | null;
+  last_error: string | null;
   queue_published_at: string | null;
+  completed_at: string | null;
 }
 
 export interface CreateJobParams {
@@ -93,5 +103,230 @@ export class JobsRepository {
       )
       .bind(publishedAt, publishedAt, jobId)
       .run();
+  }
+
+  async findJobById(jobId: string): Promise<WebhookJobRecord | null> {
+    return this.db
+      .prepare(
+        `SELECT id, tenant_id, destination_id, event_id, event_type, payload_json,
+                status, attempt_count, max_attempts, locked_at, lease_expires_at,
+                lock_owner, last_http_status, last_error, queue_published_at, completed_at
+         FROM webhook_jobs
+         WHERE id = ?
+         LIMIT 1`,
+      )
+      .bind(jobId)
+      .first<WebhookJobRecord>();
+  }
+
+  async findDestinationByIdAndTenant(
+    destinationId: string,
+    tenantId: string,
+  ): Promise<DestinationRecord | null> {
+    return this.db
+      .prepare(
+        `SELECT id, tenant_id, url, normalized_hostname, max_attempts, is_active
+         FROM webhook_destinations
+         WHERE id = ? AND tenant_id = ?
+         LIMIT 1`,
+      )
+      .bind(destinationId, tenantId)
+      .first<DestinationRecord>();
+  }
+
+  /**
+   * Atomically claims an eligible job ('queued' or 'retrying') and creates
+   * its corresponding 'claimed' delivery_attempts record in a single D1 batch.
+   */
+  async claimJobAndCreateAttempt(params: {
+    jobId: string;
+    attemptId: string;
+    lockOwner: string;
+    lockedAt: string;
+    leaseExpiresAt: string;
+  }): Promise<boolean> {
+    const claimStmt = this.db
+      .prepare(
+        `UPDATE webhook_jobs
+         SET status = 'processing',
+             attempt_count = attempt_count + 1,
+             locked_at = ?,
+             lease_expires_at = ?,
+             lock_owner = ?,
+             updated_at = ?
+         WHERE id = ? AND status IN ('queued', 'retrying')`,
+      )
+      .bind(
+        params.lockedAt,
+        params.leaseExpiresAt,
+        params.lockOwner,
+        params.lockedAt,
+        params.jobId,
+      );
+
+    const attemptStmt = this.db
+      .prepare(
+        `INSERT INTO delivery_attempts (id, job_id, tenant_id, attempt_number, status)
+         SELECT ?, id, tenant_id, attempt_count, 'claimed'
+         FROM webhook_jobs
+         WHERE id = ? AND status = 'processing' AND lock_owner = ?`,
+      )
+      .bind(params.attemptId, params.jobId, params.lockOwner);
+
+    const [claimResult] = await this.db.batch([claimStmt, attemptStmt]);
+    return (claimResult.meta?.changes ?? 0) > 0;
+  }
+
+  async finalizeJobSuccess(params: {
+    jobId: string;
+    lockOwner: string;
+    httpStatus: number;
+    completedAt: string;
+  }): Promise<boolean> {
+    const result = await this.db
+      .prepare(
+        `UPDATE webhook_jobs
+         SET status = 'success',
+             last_http_status = ?,
+             last_error = NULL,
+             locked_at = NULL,
+             lease_expires_at = NULL,
+             lock_owner = NULL,
+             completed_at = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'processing' AND lock_owner = ?`,
+      )
+      .bind(
+        params.httpStatus,
+        params.completedAt,
+        params.completedAt,
+        params.jobId,
+        params.lockOwner,
+      )
+      .run();
+
+    return (result.meta?.changes ?? 0) > 0;
+  }
+
+  async finalizeJobFailure(params: {
+    jobId: string;
+    lockOwner: string;
+    httpStatus: number | null;
+    errorMessage: string;
+    completedAt: string;
+  }): Promise<boolean> {
+    const result = await this.db
+      .prepare(
+        `UPDATE webhook_jobs
+         SET status = 'failed',
+             last_http_status = ?,
+             last_error = ?,
+             locked_at = NULL,
+             lease_expires_at = NULL,
+             lock_owner = NULL,
+             completed_at = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'processing' AND lock_owner = ?`,
+      )
+      .bind(
+        params.httpStatus,
+        params.errorMessage,
+        params.completedAt,
+        params.completedAt,
+        params.jobId,
+        params.lockOwner,
+      )
+      .run();
+
+    return (result.meta?.changes ?? 0) > 0;
+  }
+
+  async findExpiredProcessingJobs(
+    nowIso: string,
+    limit = 50,
+  ): Promise<WebhookJobRecord[]> {
+    const result = await this.db
+      .prepare(
+        `SELECT id, tenant_id, destination_id, event_id, event_type, payload_json,
+                status, attempt_count, max_attempts, locked_at, lease_expires_at,
+                lock_owner, last_http_status, last_error, queue_published_at, completed_at
+         FROM webhook_jobs
+         WHERE status = 'processing' AND lease_expires_at < ?
+         ORDER BY lease_expires_at ASC
+         LIMIT ?`,
+      )
+      .bind(nowIso, limit)
+      .all<WebhookJobRecord>();
+
+    return result.results ?? [];
+  }
+
+  /**
+   * Atomically recovers an expired 'processing' job and its orphaned attempt
+   * in a single D1 batch, conditional on status, lock_owner, and expired lease.
+   */
+  async recoverExpiredJobAndAttempt(params: {
+    jobId: string;
+    expectedLockOwner: string;
+    nowIso: string;
+    nextStatus: 'retrying' | 'dead_letter';
+    attemptId: string;
+    attemptStatus: 'failed' | 'unknown';
+    attemptError: string;
+  }): Promise<boolean> {
+    const deadLetteredAt = params.nextStatus === 'dead_letter' ? params.nowIso : null;
+    const completedAt = params.nextStatus === 'dead_letter' ? params.nowIso : null;
+
+    const updateJobStmt = this.db
+      .prepare(
+        `UPDATE webhook_jobs
+         SET status = ?,
+             locked_at = NULL,
+             lease_expires_at = NULL,
+             lock_owner = NULL,
+             dead_lettered_at = COALESCE(dead_lettered_at, ?),
+             completed_at = COALESCE(completed_at, ?),
+             updated_at = ?
+         WHERE id = ?
+           AND status = 'processing'
+           AND lock_owner = ?
+           AND lease_expires_at < ?`,
+      )
+      .bind(
+        params.nextStatus,
+        deadLetteredAt,
+        completedAt,
+        params.nowIso,
+        params.jobId,
+        params.expectedLockOwner,
+        params.nowIso,
+      );
+
+    const updateAttemptStmt = this.db
+      .prepare(
+        `UPDATE delivery_attempts
+         SET status = ?,
+             error_message = ?,
+             completed_at = ?
+         WHERE id = ?
+           AND job_id = ?
+           AND status IN ('claimed', 'in_progress')
+           AND EXISTS (
+             SELECT 1 FROM webhook_jobs
+             WHERE id = ? AND status = ? AND lock_owner IS NULL
+           )`,
+      )
+      .bind(
+        params.attemptStatus,
+        params.attemptError,
+        params.nowIso,
+        params.attemptId,
+        params.jobId,
+        params.jobId,
+        params.nextStatus,
+      );
+
+    const [jobResult] = await this.db.batch([updateJobStmt, updateAttemptStmt]);
+    return (jobResult.meta?.changes ?? 0) > 0;
   }
 }
