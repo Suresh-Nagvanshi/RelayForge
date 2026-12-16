@@ -3,6 +3,9 @@
   "name": "relayforge",
   "main": "src/index.ts",
   "compatibility_date": "2025-02-01",
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
   "observability": {
     "enabled": true
   }
