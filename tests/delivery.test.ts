@@ -167,6 +167,45 @@ function createStatefulMockDb(
           job.updated_at = updatedAt;
           return { meta: { changes: 1 } };
         }
+        if (sql.includes("SET status = 'retrying'")) {
+          const [httpStatus, errorMessage, updatedAt, jobId, lockOwner] = bound as [
+            number | null,
+            string,
+            string,
+            string,
+            string,
+          ];
+          const job = jobs.find(
+            (j) => j.id === jobId && j.status === 'processing' && j.lock_owner === lockOwner,
+          );
+          if (!job) return { meta: { changes: 0 } };
+          job.status = 'retrying';
+          job.last_http_status = httpStatus;
+          job.last_error = errorMessage;
+          job.locked_at = null;
+          job.lease_expires_at = null;
+          job.lock_owner = null;
+          job.updated_at = updatedAt;
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("SET status = 'dead_letter'")) {
+          const [httpStatus, errorMessage, deadLetteredAt, completedAt, updatedAt, jobId, lockOwner] =
+            bound as [number | null, string, string, string, string, string, string];
+          const job = jobs.find(
+            (j) => j.id === jobId && j.status === 'processing' && j.lock_owner === lockOwner,
+          );
+          if (!job) return { meta: { changes: 0 } };
+          job.status = 'dead_letter';
+          job.last_http_status = httpStatus;
+          job.last_error = errorMessage;
+          job.locked_at = null;
+          job.lease_expires_at = null;
+          job.lock_owner = null;
+          job.completed_at = completedAt;
+          job.updated_at = updatedAt;
+          void deadLetteredAt;
+          return { meta: { changes: 1 } };
+        }
         if (sql.includes("SET status = 'failed'")) {
           const [httpStatus, errorMessage, completedAt, updatedAt, jobId, lockOwner] = bound as [
             number | null,
@@ -306,7 +345,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     expect(messages[0].ack).toHaveBeenCalledTimes(1);
   });
 
-  it('4. marks 5xx response as failed without retries in Stage 4', async () => {
+  it('4. marks 5xx response as retrying when attempts remain', async () => {
     const jobs = [makeJob()];
     const attempts: MockAttempt[] = [];
     const db = createStatefulMockDb([baseDest], jobs, attempts);
@@ -319,13 +358,13 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
-    expect(jobs[0].status).toBe('failed');
+    expect(jobs[0].status).toBe('retrying');
     expect(jobs[0].last_http_status).toBe(503);
     expect(attempts[0].status).toBe('failed');
     expect(messages[0].ack).toHaveBeenCalledTimes(1);
   });
 
-  it('5. records timeout outcome', async () => {
+  it('5. records timeout outcome and marks job retrying when attempts remain', async () => {
     const jobs = [makeJob()];
     const attempts: MockAttempt[] = [];
     const db = createStatefulMockDb([baseDest], jobs, attempts);
@@ -342,7 +381,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
-    expect(jobs[0].status).toBe('failed');
+    expect(jobs[0].status).toBe('retrying');
     expect(jobs[0].last_http_status).toBeNull();
     expect(attempts[0].status).toBe('timeout');
     expect(messages[0].ack).toHaveBeenCalledTimes(1);

@@ -4,6 +4,7 @@ import { JobsRepository } from '../repositories/jobs.repository.js';
 import type { WebhookBindings } from '../routes/webhook.routes.js';
 import { DeliveryService } from '../services/delivery.service.js';
 import type { WebhookQueueMessage } from '../services/ingestion.service.js';
+import { decideNextJobState } from '../services/retry.service.js';
 
 const queueMessageSchema = z.object({
   jobId: z.string().min(1),
@@ -83,7 +84,7 @@ export async function handleWebhookQueue(
       const completedAt = new Date().toISOString();
       await attemptsRepo.completeAttempt({
         attemptId,
-        status: result.status,
+        status: result.attemptStatus,
         httpStatus: result.httpStatus,
         responseBodySnippet: result.responseBodySnippet,
         errorMessage: result.errorMessage,
@@ -91,11 +92,30 @@ export async function handleWebhookQueue(
         durationMs: result.durationMs,
       });
 
-      if (result.status === 'success') {
+      const currentAttemptCount = job.attempt_count + 1;
+      const nextState = decideNextJobState(result, currentAttemptCount, job.max_attempts);
+
+      if (nextState === 'success') {
         await jobsRepo.finalizeJobSuccess({
           jobId: job.id,
           lockOwner,
           httpStatus: result.httpStatus ?? 200,
+          completedAt,
+        });
+      } else if (nextState === 'retrying') {
+        await jobsRepo.finalizeJobRetrying({
+          jobId: job.id,
+          lockOwner,
+          httpStatus: result.httpStatus,
+          errorMessage: result.errorMessage ?? 'Delivery failed; scheduled for retry',
+          updatedAt: completedAt,
+        });
+      } else if (nextState === 'dead_letter') {
+        await jobsRepo.finalizeJobDeadLetter({
+          jobId: job.id,
+          lockOwner,
+          httpStatus: result.httpStatus,
+          errorMessage: result.errorMessage ?? 'Delivery exhausted max attempts',
           completedAt,
         });
       } else {

@@ -1,5 +1,12 @@
 import { validateDestinationUrl } from '../utils/url-validator.js';
 
+export type DeliveryAttemptOutcome =
+  | 'success'
+  | 'failed'
+  | 'rate_limited'
+  | 'timeout'
+  | 'unknown';
+
 export interface DeliveryRequest {
   attemptId: string;
   destinationUrl: string;
@@ -10,7 +17,8 @@ export interface DeliveryRequest {
 }
 
 export interface DeliveryResult {
-  status: 'success' | 'failed' | 'timeout' | 'unknown';
+  attemptStatus: DeliveryAttemptOutcome;
+  retryable: boolean;
   httpStatus: number | null;
   responseBodySnippet: string | null;
   errorMessage: string | null;
@@ -20,6 +28,26 @@ export interface DeliveryResult {
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_BODY_SNIPPET_LENGTH = 1024;
 
+function classifyHttpStatus(status: number): {
+  attemptStatus: DeliveryAttemptOutcome;
+  retryable: boolean;
+} {
+  if (status >= 200 && status < 300) {
+    return { attemptStatus: 'success', retryable: false };
+  }
+  if (status === 429) {
+    return { attemptStatus: 'rate_limited', retryable: true };
+  }
+  if (status === 408) {
+    return { attemptStatus: 'timeout', retryable: true };
+  }
+  if (status >= 500 && status < 600) {
+    return { attemptStatus: 'failed', retryable: true };
+  }
+  // Other 4xx and 3xx (with redirect: 'manual') are permanent failures
+  return { attemptStatus: 'failed', retryable: false };
+}
+
 export class DeliveryService {
   constructor(private readonly fetchFn: typeof fetch = fetch) {}
 
@@ -27,7 +55,8 @@ export class DeliveryService {
     const urlCheck = validateDestinationUrl(req.destinationUrl);
     if (!urlCheck.valid) {
       return {
-        status: 'failed',
+        attemptStatus: 'failed',
+        retryable: false,
         httpStatus: null,
         responseBodySnippet: null,
         errorMessage: urlCheck.error ?? 'Invalid destination URL',
@@ -61,21 +90,14 @@ export class DeliveryService {
         snippet = null;
       }
 
-      if (response.status >= 200 && response.status < 300) {
-        return {
-          status: 'success',
-          httpStatus: response.status,
-          responseBodySnippet: snippet,
-          errorMessage: null,
-          durationMs,
-        };
-      }
+      const { attemptStatus, retryable } = classifyHttpStatus(response.status);
 
       return {
-        status: 'failed',
+        attemptStatus,
+        retryable,
         httpStatus: response.status,
         responseBodySnippet: snippet,
-        errorMessage: `HTTP ${response.status}`,
+        errorMessage: attemptStatus === 'success' ? null : `HTTP ${response.status}`,
         durationMs,
       };
     } catch (err) {
@@ -85,7 +107,8 @@ export class DeliveryService {
         (err.name === 'AbortError' || err.name === 'TimeoutError')
       ) {
         return {
-          status: 'timeout',
+          attemptStatus: 'timeout',
+          retryable: true,
           httpStatus: null,
           responseBodySnippet: null,
           errorMessage: `Request timed out after ${timeoutMs}ms`,
@@ -94,10 +117,12 @@ export class DeliveryService {
       }
 
       return {
-        status: 'unknown',
+        attemptStatus: 'unknown',
+        retryable: true,
         httpStatus: null,
         responseBodySnippet: null,
-        errorMessage: err instanceof Error ? err.message.slice(0, 512) : 'Unknown delivery error',
+        errorMessage:
+          err instanceof Error ? err.message.slice(0, 512) : 'Unknown transport error',
         durationMs,
       };
     }

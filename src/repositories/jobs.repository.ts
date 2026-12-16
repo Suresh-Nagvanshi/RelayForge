@@ -241,6 +241,72 @@ export class JobsRepository {
     return (result.meta?.changes ?? 0) > 0;
   }
 
+  async finalizeJobRetrying(params: {
+    jobId: string;
+    lockOwner: string;
+    httpStatus: number | null;
+    errorMessage: string;
+    updatedAt: string;
+  }): Promise<boolean> {
+    const result = await this.db
+      .prepare(
+        `UPDATE webhook_jobs
+         SET status = 'retrying',
+             last_http_status = ?,
+             last_error = ?,
+             locked_at = NULL,
+             lease_expires_at = NULL,
+             lock_owner = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'processing' AND lock_owner = ?`,
+      )
+      .bind(
+        params.httpStatus,
+        params.errorMessage,
+        params.updatedAt,
+        params.jobId,
+        params.lockOwner,
+      )
+      .run();
+
+    return (result.meta?.changes ?? 0) > 0;
+  }
+
+  async finalizeJobDeadLetter(params: {
+    jobId: string;
+    lockOwner: string;
+    httpStatus: number | null;
+    errorMessage: string;
+    completedAt: string;
+  }): Promise<boolean> {
+    const result = await this.db
+      .prepare(
+        `UPDATE webhook_jobs
+         SET status = 'dead_letter',
+             last_http_status = ?,
+             last_error = ?,
+             locked_at = NULL,
+             lease_expires_at = NULL,
+             lock_owner = NULL,
+             dead_lettered_at = ?,
+             completed_at = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'processing' AND lock_owner = ?`,
+      )
+      .bind(
+        params.httpStatus,
+        params.errorMessage,
+        params.completedAt,
+        params.completedAt,
+        params.completedAt,
+        params.jobId,
+        params.lockOwner,
+      )
+      .run();
+
+    return (result.meta?.changes ?? 0) > 0;
+  }
+
   async findExpiredProcessingJobs(
     nowIso: string,
     limit = 50,
