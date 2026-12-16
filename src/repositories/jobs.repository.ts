@@ -154,7 +154,12 @@ export class JobsRepository {
              lease_expires_at = ?,
              lock_owner = ?,
              updated_at = ?
-         WHERE id = ? AND status IN ('queued', 'retrying')`,
+         WHERE id = ?
+           AND attempt_count < max_attempts
+           AND (
+             status = 'queued'
+             OR (status = 'retrying' AND (next_retry_at IS NULL OR next_retry_at <= ?))
+           )`,
       )
       .bind(
         params.lockedAt,
@@ -162,6 +167,7 @@ export class JobsRepository {
         params.lockOwner,
         params.lockedAt,
         params.jobId,
+        params.lockedAt,
       );
 
     const attemptStmt = this.db
@@ -397,5 +403,92 @@ export class JobsRepository {
 
     const [jobResult] = await this.db.batch([updateJobStmt, updateAttemptStmt]);
     return (jobResult.meta?.changes ?? 0) > 0;
+  }
+
+  /**
+   * Atomically claims a bounded batch of due 'retrying' jobs for queue scheduling
+   * without changing status or incrementing attempt_count.
+   */
+  async claimDueRetriesForScheduling(params: {
+    lockOwner: string;
+    nowIso: string;
+    leaseExpiresAt: string;
+    limit?: number;
+  }): Promise<WebhookJobRecord[]> {
+    const limit = params.limit ?? 50;
+    const result = await this.db
+      .prepare(
+        `UPDATE webhook_jobs
+         SET locked_at = ?,
+             lease_expires_at = ?,
+             lock_owner = ?,
+             updated_at = ?
+         WHERE id IN (
+           SELECT id
+           FROM webhook_jobs
+           WHERE status = 'retrying'
+             AND (next_retry_at IS NULL OR next_retry_at <= ?)
+             AND attempt_count < max_attempts
+             AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+           ORDER BY next_retry_at ASC
+           LIMIT ?
+         )
+         RETURNING id, tenant_id, destination_id, event_id, event_type, payload_json,
+                   status, attempt_count, max_attempts, locked_at, lease_expires_at,
+                   lock_owner, last_http_status, last_error, queue_published_at, completed_at`,
+      )
+      .bind(
+        params.nowIso,
+        params.leaseExpiresAt,
+        params.lockOwner,
+        params.nowIso,
+        params.nowIso,
+        params.nowIso,
+        limit,
+      )
+      .all<WebhookJobRecord>();
+
+    return result.results ?? [];
+  }
+
+  async markRetryScheduled(params: {
+    jobId: string;
+    lockOwner: string;
+    publishedAt: string;
+  }): Promise<boolean> {
+    const result = await this.db
+      .prepare(
+        `UPDATE webhook_jobs
+         SET queue_published_at = ?,
+             locked_at = NULL,
+             lease_expires_at = NULL,
+             lock_owner = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'retrying' AND lock_owner = ?`,
+      )
+      .bind(params.publishedAt, params.publishedAt, params.jobId, params.lockOwner)
+      .run();
+
+    return (result.meta?.changes ?? 0) > 0;
+  }
+
+  async releaseRetryScheduleLease(params: {
+    jobId: string;
+    lockOwner: string;
+    updatedAt: string;
+  }): Promise<boolean> {
+    const result = await this.db
+      .prepare(
+        `UPDATE webhook_jobs
+         SET locked_at = NULL,
+             lease_expires_at = NULL,
+             lock_owner = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'retrying' AND lock_owner = ?`,
+      )
+      .bind(params.updatedAt, params.jobId, params.lockOwner)
+      .run();
+
+    return (result.meta?.changes ?? 0) > 0;
   }
 }
