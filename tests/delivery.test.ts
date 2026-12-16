@@ -66,7 +66,8 @@ function createStatefulMockDb(
       async first<T>() {
         if (sql.includes('FROM webhook_jobs') && sql.includes('WHERE id = ?')) {
           const [jobId] = bound as [string];
-          return (jobs.find((j) => j.id === jobId) ?? null) as T | null;
+          const found = jobs.find((j) => j.id === jobId);
+          return (found ? { ...found } : null) as T | null;
         }
         if (sql.includes('FROM webhook_destinations') && sql.includes('WHERE id = ? AND tenant_id = ?')) {
           const [destId, tenantId] = bound as [string, string];
@@ -348,16 +349,20 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     expect(messages[0].ack).toHaveBeenCalledTimes(1);
   });
 
-  it('4. marks 5xx response as retrying when attempts remain', async () => {
+  it('4. marks 5xx response as retrying when attempts remain and publishes delayed retry', async () => {
     const jobs = [makeJob()];
     const attempts: MockAttempt[] = [];
     const db = createStatefulMockDb([baseDest], jobs, attempts);
     const fetchMock = vi.fn(async () => new Response('server error', { status: 503 }));
+    const queueSend = vi.fn(async () => {});
     const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      {
+        DB: db,
+        WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+      } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -365,6 +370,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     expect(jobs[0].last_http_status).toBe(503);
     expect(jobs[0].next_retry_at).toBeTruthy();
     expect(attempts[0].status).toBe('failed');
+    expect(queueSend).toHaveBeenCalledWith({ jobId: 'job_1' }, { delaySeconds: 2 });
     expect(messages[0].ack).toHaveBeenCalledTimes(1);
   });
 
@@ -386,7 +392,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     expect(messages[0].ack).toHaveBeenCalledTimes(1);
   });
 
-  it('5. records timeout outcome and marks job retrying when attempts remain', async () => {
+  it('5. records timeout outcome, marks job retrying, and publishes delayed retry', async () => {
     const jobs = [makeJob()];
     const attempts: MockAttempt[] = [];
     const db = createStatefulMockDb([baseDest], jobs, attempts);
@@ -395,17 +401,22 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
       err.name = 'TimeoutError';
       throw err;
     });
+    const queueSend = vi.fn(async () => {});
     const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      {
+        DB: db,
+        WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+      } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
     expect(jobs[0].status).toBe('retrying');
     expect(jobs[0].last_http_status).toBeNull();
     expect(attempts[0].status).toBe('timeout');
+    expect(queueSend).toHaveBeenCalledWith({ jobId: 'job_1' }, { delaySeconds: 2 });
     expect(messages[0].ack).toHaveBeenCalledTimes(1);
   });
 
@@ -515,5 +526,125 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     expect(updated).toBe(false);
     expect(jobs[0].lock_owner).toBe('newer_owner');
     expect(jobs[0].status).toBe('processing');
+  });
+
+  it('13. uses 2s, 4s, 8s delaySeconds for attempts 1, 2, 3 and Retry-After for 429', async () => {
+    const cases: Array<{
+      attemptCount: number;
+      status: number;
+      headers: Record<string, string>;
+      expectedDelay: number;
+    }> = [
+      { attemptCount: 0, status: 503, headers: {}, expectedDelay: 2 },
+      { attemptCount: 1, status: 503, headers: {}, expectedDelay: 4 },
+      { attemptCount: 2, status: 503, headers: {}, expectedDelay: 8 },
+      { attemptCount: 0, status: 429, headers: { 'Retry-After': '15' }, expectedDelay: 15 },
+    ];
+
+    for (const c of cases) {
+      const jobs = [makeJob({ attempt_count: c.attemptCount })];
+      const db = createStatefulMockDb([baseDest], jobs, []);
+      const queueSend = vi.fn(async () => {});
+      const fetchMock = vi.fn(
+        async () => new Response('retry', { status: c.status, headers: c.headers }),
+      );
+      const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+
+      await handleWebhookQueue(
+        batch,
+        {
+          DB: db,
+          WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+        } as WebhookBindings,
+        new DeliveryService(fetchMock as unknown as typeof fetch),
+      );
+
+      expect(queueSend).toHaveBeenCalledWith(
+        { jobId: 'job_1' },
+        { delaySeconds: c.expectedDelay },
+      );
+      expect(messages[0].ack).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('14. 2xx success and 4xx permanent failure do not publish another Queue message', async () => {
+    for (const status of [200, 400]) {
+      const jobs = [makeJob()];
+      const db = createStatefulMockDb([baseDest], jobs, []);
+      const queueSend = vi.fn(async () => {});
+      const fetchMock = vi.fn(async () => new Response('resp', { status }));
+      const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+
+      await handleWebhookQueue(
+        batch,
+        {
+          DB: db,
+          WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+        } as WebhookBindings,
+        new DeliveryService(fetchMock as unknown as typeof fetch),
+      );
+
+      expect(queueSend).not.toHaveBeenCalled();
+      expect(messages[0].ack).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('15. delayed Queue publish failure preserves retrying state and acks original message', async () => {
+    const jobs = [makeJob()];
+    const db = createStatefulMockDb([baseDest], jobs, []);
+    const queueSend = vi.fn(async () => {
+      throw new Error('Queue send failed');
+    });
+    const fetchMock = vi.fn(async () => new Response('err', { status: 503 }));
+    const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+
+    await handleWebhookQueue(
+      batch,
+      {
+        DB: db,
+        WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+      } as WebhookBindings,
+      new DeliveryService(fetchMock as unknown as typeof fetch),
+    );
+
+    expect(jobs[0].status).toBe('retrying');
+    expect(jobs[0].next_retry_at).toBeTruthy();
+    expect(messages[0].ack).toHaveBeenCalledTimes(1);
+    expect(messages[0].retry).not.toHaveBeenCalled();
+  });
+
+  it('16. failed finalizeJobRetrying does not publish delayed message and calls message.retry()', async () => {
+    const jobs = [makeJob()];
+    const db = createStatefulMockDb([baseDest], jobs, []);
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      if (sql.includes("SET status = 'retrying'")) {
+        return {
+          bind: () => ({
+            run: async () => {
+              throw new Error('D1 write failed');
+            },
+          }),
+        };
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare;
+
+    const queueSend = vi.fn(async () => {});
+    const fetchMock = vi.fn(async () => new Response('err', { status: 503 }));
+    const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+
+    await handleWebhookQueue(
+      batch,
+      {
+        DB: db,
+        WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+      } as WebhookBindings,
+      new DeliveryService(fetchMock as unknown as typeof fetch),
+    );
+
+    expect(queueSend).not.toHaveBeenCalled();
+    expect(messages[0].ack).not.toHaveBeenCalled();
+    expect(messages[0].retry).toHaveBeenCalledTimes(1);
   });
 });

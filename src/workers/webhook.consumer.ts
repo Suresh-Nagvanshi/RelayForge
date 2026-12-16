@@ -125,6 +125,22 @@ export async function handleWebhookQueue(
           nextRetryAt,
           updatedAt: completedAt,
         });
+
+        const delaySeconds = Math.ceil(delayMs / 1000);
+        if (Number.isInteger(delaySeconds) && delaySeconds >= 0 && delaySeconds <= 86_400) {
+          try {
+            await env.WEBHOOK_QUEUE.send({ jobId: job.id }, { delaySeconds });
+          } catch (err) {
+            console.error(
+              `[consumer] delayed queue publish failed for job ${job.id}; Cron will recover`,
+              err,
+            );
+          }
+        } else {
+          console.error(
+            `[consumer] invalid delaySeconds (${delaySeconds}) for job ${job.id}; Cron will recover`,
+          );
+        }
       } else if (nextState === 'dead_letter') {
         await jobsRepo.finalizeJobDeadLetter({
           jobId: job.id,
