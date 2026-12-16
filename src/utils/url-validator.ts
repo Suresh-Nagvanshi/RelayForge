@@ -20,6 +20,11 @@ export interface UrlValidationResult {
   error?: string;
 }
 
+export function normalizeHostname(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  return parsed.hostname.toLowerCase().replace(/\.+$/, '');
+}
+
 /**
  * Validates a webhook destination URL for protocol and basic SSRF hostname checks.
  * Note: This performs syntactic/hostname checks only; it does not resolve DNS records
@@ -37,7 +42,7 @@ export function validateDestinationUrl(rawUrl: string): UrlValidationResult {
     return { valid: false, error: 'Only HTTPS destination URLs are supported' };
   }
 
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, '');
   if (!hostname) {
     return { valid: false, error: 'Destination URL must include a hostname' };
   }

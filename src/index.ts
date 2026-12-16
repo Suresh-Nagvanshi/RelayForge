@@ -5,6 +5,7 @@ import { webhookRoutes, type WebhookBindings } from './routes/webhook.routes.js'
 import type { WebhookQueueMessage } from './services/ingestion.service.js';
 import { LeaseRecoveryService } from './services/lease-recovery.service.js';
 import { RetrySchedulerService } from './services/retry-scheduler.service.js';
+import { RateLimiter } from './durable-objects/rate-limiter.js';
 import { handleWebhookQueue } from './workers/webhook.consumer.js';
 
 const app = new Hono<{ Bindings: WebhookBindings }>();
@@ -54,7 +55,7 @@ export async function runScheduledMaintenance(
   }
 }
 
-export { app };
+export { app, RateLimiter };
 
 export default {
   fetch: app.fetch,

@@ -13,6 +13,8 @@ export interface DeliveryAttemptRecord {
   tenant_id: string;
   attempt_number: number;
   status: AttemptStatus;
+  http_status: number | null;
+  error_message: string | null;
   started_at: string | null;
   completed_at: string | null;
 }
@@ -23,7 +25,7 @@ export class AttemptsRepository {
   async findLatestAttemptByJobId(jobId: string): Promise<DeliveryAttemptRecord | null> {
     return this.db
       .prepare(
-        `SELECT id, job_id, tenant_id, attempt_number, status, started_at, completed_at
+        `SELECT id, job_id, tenant_id, attempt_number, status, http_status, error_message, started_at, completed_at
          FROM delivery_attempts
          WHERE job_id = ?
          ORDER BY attempt_number DESC

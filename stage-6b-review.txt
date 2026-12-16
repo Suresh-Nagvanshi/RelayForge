@@ -1,0 +1,975 @@
+﻿diff --git a/src/durable-objects/rate-limiter.ts b/src/durable-objects/rate-limiter.ts
+index e69de29..2119ddd 100644
+--- a/src/durable-objects/rate-limiter.ts
++++ b/src/durable-objects/rate-limiter.ts
+@@ -0,0 +1,79 @@
++import { DurableObject } from 'cloudflare:workers';
++
++export interface TokenBucketState {
++  tokens: number;
++  lastRefillMs: number;
++}
++
++export interface RateLimitDecision {
++  allowed: boolean;
++  retryAfterMs: number;
++}
++
++const DEFAULT_CAPACITY = 10;
++const DEFAULT_REFILL_RATE_PER_SEC = 1;
++const STORAGE_KEY = 'bucket';
++
++export class RateLimiter extends DurableObject<Record<string, unknown>> {
++  private readonly capacity: number;
++  private readonly refillRatePerSec: number;
++
++  constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
++    super(ctx, env);
++    this.capacity = DEFAULT_CAPACITY;
++    this.refillRatePerSec = DEFAULT_REFILL_RATE_PER_SEC;
++  }
++
++  async consume(nowMs: number = Date.now()): Promise<RateLimitDecision> {
++    if (!Number.isFinite(nowMs) || nowMs < 0) {
++      throw new Error('Invalid timestamp');
++    }
++
++    return this.ctx.blockConcurrencyWhile(async () => {
++      const stored = await this.ctx.storage.get<TokenBucketState>(STORAGE_KEY);
++
++      let tokens = this.capacity;
++      let effectiveNowMs = nowMs;
++
++      if (stored !== undefined) {
++        if (
++          stored &&
++          typeof stored.tokens === 'number' &&
++          Number.isFinite(stored.tokens) &&
++          stored.tokens >= 0 &&
++          stored.tokens <= this.capacity &&
++          typeof stored.lastRefillMs === 'number' &&
++          Number.isFinite(stored.lastRefillMs) &&
++          stored.lastRefillMs >= 0
++        ) {
++          effectiveNowMs = Math.max(nowMs, stored.lastRefillMs);
++          const elapsedSeconds = Math.max(0, (effectiveNowMs - stored.lastRefillMs) / 1000);
++          tokens = Math.min(this.capacity, stored.tokens + elapsedSeconds * this.refillRatePerSec);
++        } else {
++          // Conservative reset on corrupted stored state: do not grant a full burst
++          tokens = 0;
++          effectiveNowMs = nowMs;
++        }
++      }
++
++      if (tokens >= 1) {
++        const nextTokens = Math.max(0, tokens - 1);
++        await this.ctx.storage.put(STORAGE_KEY, {
++          tokens: nextTokens,
++          lastRefillMs: effectiveNowMs,
++        });
++        return { allowed: true, retryAfterMs: 0 };
++      }
++
++      const retryAfterMs = Math.max(
++        1,
++        Math.ceil(((1 - tokens) / this.refillRatePerSec) * 1000),
++      );
++      await this.ctx.storage.put(STORAGE_KEY, {
++        tokens,
++        lastRefillMs: effectiveNowMs,
++      });
++      return { allowed: false, retryAfterMs };
++    });
++  }
++}
+diff --git a/src/index.ts b/src/index.ts
+index e21878f..435cd34 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -5,6 +5,7 @@ import { webhookRoutes, type WebhookBindings } from './routes/webhook.routes.js'
+ import type { WebhookQueueMessage } from './services/ingestion.service.js';
+ import { LeaseRecoveryService } from './services/lease-recovery.service.js';
+ import { RetrySchedulerService } from './services/retry-scheduler.service.js';
++import { RateLimiter } from './durable-objects/rate-limiter.js';
+ import { handleWebhookQueue } from './workers/webhook.consumer.js';
+ 
+ const app = new Hono<{ Bindings: WebhookBindings }>();
+@@ -54,7 +55,7 @@ export async function runScheduledMaintenance(
+   }
+ }
+ 
+-export { app };
++export { app, RateLimiter };
+ 
+ export default {
+   fetch: app.fetch,
+diff --git a/src/repositories/attempts.repository.ts b/src/repositories/attempts.repository.ts
+index 6444c5f..1685ca9 100644
+--- a/src/repositories/attempts.repository.ts
++++ b/src/repositories/attempts.repository.ts
+@@ -13,6 +13,8 @@ export interface DeliveryAttemptRecord {
+   tenant_id: string;
+   attempt_number: number;
+   status: AttemptStatus;
++  http_status: number | null;
++  error_message: string | null;
+   started_at: string | null;
+   completed_at: string | null;
+ }
+@@ -23,7 +25,7 @@ export class AttemptsRepository {
+   async findLatestAttemptByJobId(jobId: string): Promise<DeliveryAttemptRecord | null> {
+     return this.db
+       .prepare(
+-        `SELECT id, job_id, tenant_id, attempt_number, status, started_at, completed_at
++        `SELECT id, job_id, tenant_id, attempt_number, status, http_status, error_message, started_at, completed_at
+          FROM delivery_attempts
+          WHERE job_id = ?
+          ORDER BY attempt_number DESC
+diff --git a/src/repositories/jobs.repository.ts b/src/repositories/jobs.repository.ts
+index b2b096c..d4ddcf4 100644
+--- a/src/repositories/jobs.repository.ts
++++ b/src/repositories/jobs.repository.ts
+@@ -94,6 +94,7 @@ export class JobsRepository {
+     return (result.meta?.changes ?? 0) > 0;
+   }
+ 
++
+   async markQueuePublished(jobId: string, publishedAt: string): Promise<void> {
+     await this.db
+       .prepare(
+@@ -183,6 +184,127 @@ export class JobsRepository {
+     return (claimResult.meta?.changes ?? 0) > 0;
+   }
+ 
++  /**
++   * Phase 1: Atomically acquires a processing lease without incrementing
++   * attempt_count or creating a delivery_attempts record.
++   */
++  async acquireProcessingLease(params: {
++    jobId: string;
++    lockOwner: string;
++    lockedAt: string;
++    leaseExpiresAt: string;
++  }): Promise<boolean> {
++    const result = await this.db
++      .prepare(
++        `UPDATE webhook_jobs
++         SET status = 'processing',
++             locked_at = ?,
++             lease_expires_at = ?,
++             lock_owner = ?,
++             updated_at = ?
++         WHERE id = ?
++           AND attempt_count < max_attempts
++           AND (
++             status = 'queued'
++             OR (status = 'retrying' AND (next_retry_at IS NULL OR next_retry_at <= ?))
++           )`,
++      )
++      .bind(
++        params.lockedAt,
++        params.leaseExpiresAt,
++        params.lockOwner,
++        params.lockedAt,
++        params.jobId,
++        params.lockedAt,
++      )
++      .run();
++
++    return (result.meta?.changes ?? 0) > 0;
++  }
++
++
++  /**
++   * Phase 2: Atomically increments attempt_count and creates the 'claimed'
++   * delivery_attempts record, conditional on active processing ownership.
++   */
++  async createAttemptForLease(params: {
++    jobId: string;
++    attemptId: string;
++    lockOwner: string;
++  }): Promise<boolean> {
++    const incrementStmt = this.db
++      .prepare(
++        `UPDATE webhook_jobs
++         SET attempt_count = attempt_count + 1
++         WHERE id = ?
++           AND status = 'processing'
++           AND lock_owner = ?
++           AND attempt_count < max_attempts`,
++      )
++      .bind(params.jobId, params.lockOwner);
++
++    const insertAttemptStmt = this.db
++      .prepare(
++        `INSERT INTO delivery_attempts (id, job_id, tenant_id, attempt_number, status)
++         SELECT ?, id, tenant_id, attempt_count, 'claimed'
++         FROM webhook_jobs
++         WHERE id = ? AND status = 'processing' AND lock_owner = ?`,
++      )
++      .bind(params.attemptId, params.jobId, params.lockOwner);
++
++    const [incResult] = await this.db.batch([incrementStmt, insertAttemptStmt]);
++    return (incResult.meta?.changes ?? 0) > 0;
++  }
++
++  async releaseRateLimitedLease(params: {
++    jobId: string;
++    lockOwner: string;
++    nextRetryAt: string;
++    updatedAt: string;
++  }): Promise<boolean> {
++    const result = await this.db
++      .prepare(
++        `UPDATE webhook_jobs
++         SET status = 'retrying',
++             next_retry_at = ?,
++             locked_at = NULL,
++             lease_expires_at = NULL,
++             lock_owner = NULL,
++             updated_at = ?
++         WHERE id = ? AND status = 'processing' AND lock_owner = ?`,
++      )
++      .bind(params.nextRetryAt, params.updatedAt, params.jobId, params.lockOwner)
++      .run();
++
++    return (result.meta?.changes ?? 0) > 0;
++  }
++
++
++  async releaseExpiredPhase1Lease(params: {
++    jobId: string;
++    expectedLockOwner: string;
++    nowIso: string;
++  }): Promise<boolean> {
++    const result = await this.db
++      .prepare(
++        `UPDATE webhook_jobs
++         SET status = 'retrying',
++             locked_at = NULL,
++             lease_expires_at = NULL,
++             lock_owner = NULL,
++             updated_at = ?
++         WHERE id = ?
++           AND status = 'processing'
++           AND lock_owner = ?
++           AND lease_expires_at < ?`,
++      )
++      .bind(params.nowIso, params.jobId, params.expectedLockOwner, params.nowIso)
++      .run();
++
++    return (result.meta?.changes ?? 0) > 0;
++  }
++
++
+   async finalizeJobSuccess(params: {
+     jobId: string;
+     lockOwner: string;
+@@ -214,6 +336,7 @@ export class JobsRepository {
+     return (result.meta?.changes ?? 0) > 0;
+   }
+ 
++
+   async finalizeJobFailure(params: {
+     jobId: string;
+     lockOwner: string;
+@@ -247,6 +370,7 @@ export class JobsRepository {
+     return (result.meta?.changes ?? 0) > 0;
+   }
+ 
++
+   async finalizeJobRetrying(params: {
+     jobId: string;
+     lockOwner: string;
+@@ -281,6 +405,7 @@ export class JobsRepository {
+     return (result.meta?.changes ?? 0) > 0;
+   }
+ 
++
+   async finalizeJobDeadLetter(params: {
+     jobId: string;
+     lockOwner: string;
+@@ -316,6 +441,7 @@ export class JobsRepository {
+     return (result.meta?.changes ?? 0) > 0;
+   }
+ 
++
+   async findExpiredProcessingJobs(
+     nowIso: string,
+     limit = 50,
+@@ -472,6 +598,7 @@ export class JobsRepository {
+     return (result.meta?.changes ?? 0) > 0;
+   }
+ 
++
+   async releaseRetryScheduleLease(params: {
+     jobId: string;
+     lockOwner: string;
+@@ -491,4 +618,57 @@ export class JobsRepository {
+ 
+     return (result.meta?.changes ?? 0) > 0;
+   }
++
++  async finalizeExpiredJobFromCompletedAttempt(params: {
++    jobId: string;
++    expectedLockOwner: string;
++    nowIso: string;
++    nextStatus: 'success' | 'failed' | 'retrying' | 'dead_letter';
++    httpStatus: number | null;
++    errorMessage: string | null;
++    nextRetryAt: string | null;
++  }): Promise<boolean> {
++    const completedAt =
++      params.nextStatus === 'success' ||
++      params.nextStatus === 'failed' ||
++      params.nextStatus === 'dead_letter'
++        ? params.nowIso
++        : null;
++    const deadLetteredAt = params.nextStatus === 'dead_letter' ? params.nowIso : null;
++
++    const result = await this.db
++      .prepare(
++        `UPDATE webhook_jobs
++         SET status = ?,
++             last_http_status = ?,
++             last_error = ?,
++             next_retry_at = CASE WHEN ? = 'retrying' THEN ? ELSE next_retry_at END,
++             locked_at = NULL,
++             lease_expires_at = NULL,
++             lock_owner = NULL,
++             dead_lettered_at = COALESCE(dead_lettered_at, ?),
++             completed_at = COALESCE(completed_at, ?),
++             updated_at = ?
++         WHERE id = ?
++           AND status = 'processing'
++           AND lock_owner = ?
++           AND lease_expires_at < ?`,
++      )
++      .bind(
++        params.nextStatus,
++        params.httpStatus,
++        params.errorMessage,
++        params.nextStatus,
++        params.nextRetryAt,
++        deadLetteredAt,
++        completedAt,
++        params.nowIso,
++        params.jobId,
++        params.expectedLockOwner,
++        params.nowIso,
++      )
++      .run();
++
++    return (result.meta?.changes ?? 0) > 0;
++  }
+ }
+diff --git a/src/routes/webhook.routes.ts b/src/routes/webhook.routes.ts
+index e73671e..5e4e8b8 100644
+--- a/src/routes/webhook.routes.ts
++++ b/src/routes/webhook.routes.ts
+@@ -1,4 +1,5 @@
+ import { Hono } from 'hono';
++import type { RateLimiter } from '../durable-objects/rate-limiter.js';
+ import { apiKeyAuth, type AuthBindings, type AuthVariables } from '../middleware/auth.js';
+ import { dispatchWebhookSchema } from '../middleware/validation.js';
+ import { JobsRepository } from '../repositories/jobs.repository.js';
+@@ -13,6 +14,7 @@ import {
+ export interface WebhookBindings extends AuthBindings {
+   DB: D1Database;
+   WEBHOOK_QUEUE: Queue<WebhookQueueMessage>;
++  RATE_LIMITER?: DurableObjectNamespace<RateLimiter>;
+ }
+ 
+ export const webhookRoutes = new Hono<{
+diff --git a/src/services/lease-recovery.service.ts b/src/services/lease-recovery.service.ts
+index 301b328..2d4a9c8 100644
+--- a/src/services/lease-recovery.service.ts
++++ b/src/services/lease-recovery.service.ts
+@@ -1,5 +1,7 @@
+-import type { AttemptsRepository } from '../repositories/attempts.repository.js';
++import type { AttemptsRepository, DeliveryAttemptRecord } from '../repositories/attempts.repository.js';
+ import type { JobsRepository } from '../repositories/jobs.repository.js';
++import { calculateRetryDelayMs } from '../utils/backoff.js';
++import { decideNextJobState } from './retry.service.js';
+ 
+ export interface LeaseRecoveryResult {
+   scanned: number;
+@@ -8,14 +10,35 @@ export interface LeaseRecoveryResult {
+   skipped: number;
+ }
+ 
++function isCompletedAttemptRetryable(attempt: DeliveryAttemptRecord): boolean {
++  if (
++    attempt.status === 'rate_limited' ||
++    attempt.status === 'timeout' ||
++    attempt.status === 'unknown'
++  ) {
++    return true;
++  }
++  if (attempt.status === 'failed') {
++    return (
++      attempt.http_status !== null &&
++      attempt.http_status >= 500 &&
++      attempt.http_status < 600
++    );
++  }
++  return false;
++}
++
+ /**
+  * Recovers jobs whose processing lease has expired.
+  *
+- * - Case A (`claimed`): Outbound HTTP request never started; safe to close attempt as `failed`
+- *   and transition job to `retrying` (or `dead_letter` if max_attempts reached).
+- * - Case B (`in_progress`): Outbound HTTP request may have reached the destination; mark attempt
+- *   `unknown` and transition job to `retrying` (or `dead_letter`). Note: a later retry of an
+- *   `in_progress` attempt can produce duplicate external delivery.
++ * - Case A (`!latestAttempt` or `attempt_number < job.attempt_count`): Phase 1 crash;
++ *   release lease to `retrying` without modifying historical attempts.
++ * - Case B (`attempt_number > job.attempt_count`): Inconsistent state; skip and log.
++ * - Case C (`attempt_number === job.attempt_count`):
++ *   - `claimed` / `in_progress`: close attempt (`failed` / `unknown`) and transition job.
++ *   - `success`: finalize job as `success`.
++ *   - `failed` / `rate_limited` / `timeout` / `unknown`: reconcile job using retry
++ *     classification and exponential backoff fallback (Retry-After header is not persisted).
+  */
+ export class LeaseRecoveryService {
+   constructor(
+@@ -41,41 +64,119 @@ export class LeaseRecoveryService {
+       }
+ 
+       const latestAttempt = await this.attemptsRepo.findLatestAttemptByJobId(job.id);
+-      if (
+-        !latestAttempt ||
+-        (latestAttempt.status !== 'claimed' && latestAttempt.status !== 'in_progress')
+-      ) {
++
++      // Case A: Phase 1 crash (no attempt created for the current processing lease)
++      if (!latestAttempt || latestAttempt.attempt_number < job.attempt_count) {
++        const released = await this.jobsRepo.releaseExpiredPhase1Lease({
++          jobId: job.id,
++          expectedLockOwner: job.lock_owner,
++          nowIso,
++        });
++        if (released) {
++          recoveredToRetrying += 1;
++        } else {
++          skipped += 1;
++        }
++        continue;
++      }
++
++      // Case B: Inconsistent attempt_number > job.attempt_count
++      if (latestAttempt.attempt_number > job.attempt_count) {
++        console.error(
++          `[lease-recovery] inconsistent attempt_number (${latestAttempt.attempt_number}) > job.attempt_count (${job.attempt_count}) for job ${job.id}; skipping`,
++        );
+         skipped += 1;
+         continue;
+       }
+ 
+-      const nextStatus: 'retrying' | 'dead_letter' =
+-        job.attempt_count < job.max_attempts ? 'retrying' : 'dead_letter';
++      // Case C1: Unfinished attempt (claimed or in_progress)
++      if (latestAttempt.status === 'claimed' || latestAttempt.status === 'in_progress') {
++        const nextStatus: 'retrying' | 'dead_letter' =
++          job.attempt_count < job.max_attempts ? 'retrying' : 'dead_letter';
++
++        const isInProgress = latestAttempt.status === 'in_progress';
++        const attemptStatus = isInProgress ? 'unknown' : 'failed';
++        const attemptError = isInProgress
++          ? 'Consumer lease expired while outbound request was in progress'
++          : 'Consumer lease expired before outbound request started';
++
++        const recovered = await this.jobsRepo.recoverExpiredJobAndAttempt({
++          jobId: job.id,
++          expectedLockOwner: job.lock_owner,
++          nowIso,
++          nextStatus,
++          attemptId: latestAttempt.id,
++          attemptStatus,
++          attemptError,
++        });
++
++        if (!recovered) {
++          skipped += 1;
++          continue;
++        }
++
++        if (nextStatus === 'retrying') {
++          recoveredToRetrying += 1;
++        } else {
++          movedToDeadLetter += 1;
++        }
++        continue;
++      }
++
++      // Case C2: Completed attempt (worker crashed before job finalization)
++      if (latestAttempt.status === 'success') {
++        const finalized = await this.jobsRepo.finalizeExpiredJobFromCompletedAttempt({
++          jobId: job.id,
++          expectedLockOwner: job.lock_owner,
++          nowIso,
++          nextStatus: 'success',
++          httpStatus: latestAttempt.http_status ?? 200,
++          errorMessage: null,
++          nextRetryAt: null,
++        });
++        if (!finalized) {
++          skipped += 1;
++        }
++        continue;
++      }
++
++      const retryable = isCompletedAttemptRetryable(latestAttempt);
++      const nextStatus = decideNextJobState(
++        { attemptStatus: latestAttempt.status, retryable },
++        job.attempt_count,
++        job.max_attempts,
++      );
+ 
+-      const isInProgress = latestAttempt.status === 'in_progress';
+-      const attemptStatus = isInProgress ? 'unknown' : 'failed';
+-      const attemptError = isInProgress
+-        ? 'Consumer lease expired while outbound request was in progress'
+-        : 'Consumer lease expired before outbound request started';
++      let nextRetryAt: string | null = null;
++      if (nextStatus === 'retrying') {
++        const delayMs = calculateRetryDelayMs({
++          attemptCount: job.attempt_count,
++          maxAttempts: job.max_attempts,
++          now,
++        });
++        if (delayMs !== null) {
++          nextRetryAt = new Date(now.getTime() + delayMs).toISOString();
++        }
++      }
+ 
+-      const recovered = await this.jobsRepo.recoverExpiredJobAndAttempt({
++      const finalized = await this.jobsRepo.finalizeExpiredJobFromCompletedAttempt({
+         jobId: job.id,
+         expectedLockOwner: job.lock_owner,
+         nowIso,
+         nextStatus,
+-        attemptId: latestAttempt.id,
+-        attemptStatus,
+-        attemptError,
++        httpStatus: latestAttempt.http_status,
++        errorMessage: latestAttempt.error_message,
++        nextRetryAt,
+       });
+ 
+-      if (!recovered) {
++      if (!finalized) {
+         skipped += 1;
+         continue;
+       }
+ 
+       if (nextStatus === 'retrying') {
+         recoveredToRetrying += 1;
+-      } else {
++      } else if (nextStatus === 'dead_letter') {
+         movedToDeadLetter += 1;
+       }
+     }
+diff --git a/src/utils/url-validator.ts b/src/utils/url-validator.ts
+index ea8161b..c082338 100644
+--- a/src/utils/url-validator.ts
++++ b/src/utils/url-validator.ts
+@@ -20,6 +20,11 @@ export interface UrlValidationResult {
+   error?: string;
+ }
+ 
++export function normalizeHostname(rawUrl: string): string {
++  const parsed = new URL(rawUrl);
++  return parsed.hostname.toLowerCase().replace(/\.+$/, '');
++}
++
+ /**
+  * Validates a webhook destination URL for protocol and basic SSRF hostname checks.
+  * Note: This performs syntactic/hostname checks only; it does not resolve DNS records
+@@ -37,7 +42,7 @@ export function validateDestinationUrl(rawUrl: string): UrlValidationResult {
+     return { valid: false, error: 'Only HTTPS destination URLs are supported' };
+   }
+ 
+-  const hostname = parsed.hostname.toLowerCase();
++  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+   if (!hostname) {
+     return { valid: false, error: 'Destination URL must include a hostname' };
+   }
+diff --git a/src/workers/webhook.consumer.ts b/src/workers/webhook.consumer.ts
+index 9379711..a193fbf 100644
+--- a/src/workers/webhook.consumer.ts
++++ b/src/workers/webhook.consumer.ts
+@@ -58,15 +58,62 @@ export async function handleWebhookQueue(
+       const lockedAt = now.toISOString();
+       const leaseExpiresAt = new Date(now.getTime() + LEASE_DURATION_MS).toISOString();
+ 
+-      const claimed = await jobsRepo.claimJobAndCreateAttempt({
++      // Phase 1: Acquire processing lease without incrementing attempt_count
++      const leaseAcquired = await jobsRepo.acquireProcessingLease({
+         jobId: job.id,
+-        attemptId,
+         lockOwner,
+         lockedAt,
+         leaseExpiresAt,
+       });
+ 
+-      if (!claimed) {
++      if (!leaseAcquired) {
++        message.ack();
++        continue;
++      }
++
++      // Check per-hostname Durable Object rate limiter before creating an attempt
++      if (env.RATE_LIMITER) {
++        const doId = env.RATE_LIMITER.idFromName(destination.normalized_hostname);
++        const limiter = env.RATE_LIMITER.get(doId);
++        const decision = await limiter.consume(now.getTime());
++
++        if (!decision.allowed) {
++          const retryNow = new Date();
++          const nextRetryAt = new Date(retryNow.getTime() + decision.retryAfterMs).toISOString();
++          const released = await jobsRepo.releaseRateLimitedLease({
++            jobId: job.id,
++            lockOwner,
++            nextRetryAt,
++            updatedAt: retryNow.toISOString(),
++          });
++
++          if (released) {
++            const delaySeconds = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
++            if (Number.isInteger(delaySeconds) && delaySeconds <= 86_400) {
++              try {
++                await env.WEBHOOK_QUEUE.send({ jobId: job.id }, { delaySeconds });
++              } catch (err) {
++                console.error(
++                  `[consumer] rate-limit delayed publish failed for job ${job.id}; Cron will recover`,
++                  err,
++                );
++              }
++            }
++          }
++
++          message.ack();
++          continue;
++        }
++      }
++
++      // Phase 2: Atomically increment attempt_count and create delivery_attempts record
++      const attemptCreated = await jobsRepo.createAttemptForLease({
++        jobId: job.id,
++        attemptId,
++        lockOwner,
++      });
++
++      if (!attemptCreated) {
+         message.ack();
+         continue;
+       }
+diff --git a/tests/delivery.test.ts b/tests/delivery.test.ts
+index 4833ed1..715c3e0 100644
+--- a/tests/delivery.test.ts
++++ b/tests/delivery.test.ts
+@@ -79,6 +79,47 @@ function createStatefulMockDb(
+         return null;
+       },
+       async run() {
++        if (sql.includes("SET status = 'processing'") && !sql.includes('attempt_count = attempt_count + 1')) {
++          if (options.failOnClaim) {
++            throw new Error('D1 connection error');
++          }
++          const [lockedAt, leaseExpiresAt, lockOwner, updatedAt, jobId, nowCheck] = bound as [
++            string,
++            string,
++            string,
++            string,
++            string,
++            string,
++          ];
++          const job = jobs.find(
++            (j) =>
++              j.id === jobId &&
++              j.attempt_count < j.max_attempts &&
++              (j.status === 'queued' ||
++                (j.status === 'retrying' &&
++                  (j.next_retry_at === null || j.next_retry_at === undefined || j.next_retry_at <= nowCheck))),
++          );
++          if (!job) return { meta: { changes: 0 } };
++          job.status = 'processing';
++          job.locked_at = lockedAt;
++          job.lease_expires_at = leaseExpiresAt;
++          job.lock_owner = lockOwner;
++          job.updated_at = updatedAt;
++          return { meta: { changes: 1 } };
++        }
++        if (sql.includes('SET attempt_count = attempt_count + 1') && !sql.includes("SET status = 'processing'")) {
++          const [jobId, lockOwner] = bound as [string, string];
++          const job = jobs.find(
++            (j) =>
++              j.id === jobId &&
++              j.status === 'processing' &&
++              j.lock_owner === lockOwner &&
++              j.attempt_count < j.max_attempts,
++          );
++          if (!job) return { meta: { changes: 0 } };
++          job.attempt_count += 1;
++          return { meta: { changes: 1 } };
++        }
+         if (sql.includes("SET status = 'processing'")) {
+           if (options.failOnClaim) {
+             throw new Error('D1 connection error');
+diff --git a/tests/lease-recovery.test.ts b/tests/lease-recovery.test.ts
+index a3be795..bb1d006 100644
+--- a/tests/lease-recovery.test.ts
++++ b/tests/lease-recovery.test.ts
+@@ -30,6 +30,7 @@ interface MockAttempt {
+   tenant_id: string;
+   attempt_number: number;
+   status: string;
++  http_status?: number | null;
+   error_message: string | null;
+   started_at: string | null;
+   completed_at: string | null;
+@@ -74,7 +75,54 @@ function createRecoveryMockDb(
+         return null;
+       },
+       async run() {
+-        if (sql.includes('UPDATE webhook_jobs') && sql.includes('AND lock_owner = ?')) {
++        if (sql.includes('next_retry_at = CASE WHEN ? = \'retrying\'')) {
++          const [
++            nextStatus,
++            httpStatus,
++            errorMessage,
++            ,
++            nextRetryAt,
++            deadLetteredAt,
++            completedAt,
++            updatedAt,
++            jobId,
++            expectedLockOwner,
++            nowIso,
++          ] = bound as [
++            string,
++            number | null,
++            string | null,
++            string,
++            string | null,
++            string | null,
++            string | null,
++            string,
++            string,
++            string,
++            string,
++          ];
++          const job = jobs.find(
++            (j) =>
++              j.id === jobId &&
++              j.status === 'processing' &&
++              j.lock_owner === expectedLockOwner &&
++              j.lease_expires_at !== null &&
++              j.lease_expires_at < nowIso,
++          );
++          if (!job) return { meta: { changes: 0 } };
++          job.status = nextStatus;
++          job.last_http_status = httpStatus;
++          job.last_error = errorMessage;
++          job.locked_at = null;
++          job.lease_expires_at = null;
++          job.lock_owner = null;
++          job.dead_lettered_at = job.dead_lettered_at ?? deadLetteredAt;
++          job.completed_at = job.completed_at ?? completedAt;
++          job.updated_at = updatedAt;
++          void nextRetryAt;
++          return { meta: { changes: 1 } };
++        }
++        if (sql.includes('UPDATE webhook_jobs') && sql.includes('AND lock_owner = ?') && sql.includes('dead_lettered_at')) {
+           const [
+             nextStatus,
+             deadLetteredAt,
+@@ -103,6 +151,29 @@ function createRecoveryMockDb(
+           job.updated_at = updatedAt;
+           return { meta: { changes: 1 } };
+         }
++        if (sql.includes('UPDATE webhook_jobs') && sql.includes("SET status = 'retrying'") && sql.includes('AND lock_owner = ?')) {
++          const [updatedAt, jobId, expectedLockOwner, nowIso] = bound as [
++            string,
++            string,
++            string,
++            string,
++          ];
++          const job = jobs.find(
++            (j) =>
++              j.id === jobId &&
++              j.status === 'processing' &&
++              j.lock_owner === expectedLockOwner &&
++              j.lease_expires_at !== null &&
++              j.lease_expires_at < nowIso,
++          );
++          if (!job) return { meta: { changes: 0 } };
++          job.status = 'retrying';
++          job.locked_at = null;
++          job.lease_expires_at = null;
++          job.lock_owner = null;
++          job.updated_at = updatedAt;
++          return { meta: { changes: 1 } };
++        }
+         if (sql.includes('UPDATE delivery_attempts') && sql.includes('AND EXISTS')) {
+           if (options.failBatchOnAttemptUpdate) {
+             throw new Error('D1 batch failure');
+@@ -379,4 +450,130 @@ describe('LeaseRecoveryService (Stage 4.1)', () => {
+     expect(jobs[0].lock_owner).toBe('owner_1');
+     expect(attempts[0].status).toBe('in_progress');
+   });
++
++  it('9. recovers Phase 1 crash on first attempt (no attempt record) without error', async () => {
++    const jobs = [makeProcessingJob({ attempt_count: 0, max_attempts: 4 })];
++    const attempts: MockAttempt[] = [];
++    const db = createRecoveryMockDb(jobs, attempts);
++    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
++
++    const result = await service.recoverExpiredLeases(NOW);
++
++    expect(result.recoveredToRetrying).toBe(1);
++    expect(jobs[0].status).toBe('retrying');
++    expect(jobs[0].lock_owner).toBeNull();
++    expect(jobs[0].attempt_count).toBe(0);
++    expect(attempts).toHaveLength(0);
++  });
++
++  it('10. recovers Phase 1 crash after a historical attempt without modifying the historical attempt', async () => {
++    const jobs = [makeProcessingJob({ attempt_count: 1, max_attempts: 4 })];
++    const attempts: MockAttempt[] = [
++      {
++        id: 'att_1',
++        job_id: 'job_1',
++        tenant_id: 'tenant_1',
++        attempt_number: 1,
++        status: 'failed',
++        http_status: 503,
++        error_message: 'HTTP 503',
++        started_at: '2026-12-16T12:00:00.000Z',
++        completed_at: '2026-12-16T12:00:01.000Z',
++      },
++    ];
++    const db = createRecoveryMockDb(jobs, attempts);
++    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
++
++    const result = await service.recoverExpiredLeases(NOW);
++
++    expect(result.recoveredToRetrying).toBe(1);
++    expect(jobs[0].status).toBe('retrying');
++    expect(jobs[0].lock_owner).toBeNull();
++    expect(attempts[0].status).toBe('failed');
++    expect(attempts[0].error_message).toBe('HTTP 503');
++  });
++
++  it('11. reconciles completed success attempt without re-queueing', async () => {
++    const jobs = [makeProcessingJob({ attempt_count: 1, max_attempts: 4 })];
++    const attempts: MockAttempt[] = [
++      {
++        id: 'att_1',
++        job_id: 'job_1',
++        tenant_id: 'tenant_1',
++        attempt_number: 1,
++        status: 'success',
++        http_status: 200,
++        error_message: null,
++        started_at: '2026-12-16T12:08:31.000Z',
++        completed_at: '2026-12-16T12:08:32.000Z',
++      },
++    ];
++    const db = createRecoveryMockDb(jobs, attempts);
++    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
++
++    const result = await service.recoverExpiredLeases(NOW);
++
++    expect(result.recoveredToRetrying).toBe(0);
++    expect(jobs[0].status).toBe('success');
++    expect(jobs[0].last_http_status).toBe(200);
++    expect(jobs[0].completed_at).toBe(NOW.toISOString());
++    expect(jobs[0].lock_owner).toBeNull();
++  });
++
++  it('12. reconciles completed permanent 400 as failed and 500/429/timeout/unknown as retrying', async () => {
++    const cases = [
++      { status: 'failed', http_status: 400, expectedJobStatus: 'failed' },
++      { status: 'failed', http_status: 500, expectedJobStatus: 'retrying' },
++      { status: 'rate_limited', http_status: 429, expectedJobStatus: 'retrying' },
++      { status: 'timeout', http_status: null, expectedJobStatus: 'retrying' },
++      { status: 'unknown', http_status: null, expectedJobStatus: 'retrying' },
++    ];
++
++    for (const c of cases) {
++      const jobs = [makeProcessingJob({ attempt_count: 1, max_attempts: 4 })];
++      const attempts: MockAttempt[] = [
++        {
++          id: 'att_1',
++          job_id: 'job_1',
++          tenant_id: 'tenant_1',
++          attempt_number: 1,
++          status: c.status,
++          http_status: c.http_status,
++          error_message: 'err',
++          started_at: '2026-12-16T12:08:31.000Z',
++          completed_at: '2026-12-16T12:08:32.000Z',
++        },
++      ];
++      const db = createRecoveryMockDb(jobs, attempts);
++      const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
++
++      await service.recoverExpiredLeases(NOW);
++      expect(jobs[0].status).toBe(c.expectedJobStatus);
++      expect(jobs[0].lock_owner).toBeNull();
++    }
++  });
++
++  it('13. skips inconsistent attempt_number > job.attempt_count without mutating', async () => {
++    const jobs = [makeProcessingJob({ attempt_count: 1, max_attempts: 4 })];
++    const attempts: MockAttempt[] = [
++      {
++        id: 'att_2',
++        job_id: 'job_1',
++        tenant_id: 'tenant_1',
++        attempt_number: 2,
++        status: 'failed',
++        http_status: 500,
++        error_message: 'HTTP 500',
++        started_at: '2026-12-16T12:08:31.000Z',
++        completed_at: '2026-12-16T12:08:32.000Z',
++      },
++    ];
++    const db = createRecoveryMockDb(jobs, attempts);
++    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
++
++    const result = await service.recoverExpiredLeases(NOW);
++    expect(result.skipped).toBe(1);
++    expect(jobs[0].status).toBe('processing');
++    expect(jobs[0].lock_owner).toBe('owner_1');
++  });
+ });
+diff --git a/wrangler.jsonc b/wrangler.jsonc
+index f7b5b12..0422715 100644
+--- a/wrangler.jsonc
++++ b/wrangler.jsonc
+@@ -6,6 +6,20 @@
+   "triggers": {
+     "crons": ["* * * * *"]
+   },
++  "durable_objects": {
++    "bindings": [
++      {
++        "name": "RATE_LIMITER",
++        "class_name": "RateLimiter"
++      }
++    ]
++  },
++  "migrations": [
++    {
++      "tag": "v1",
++      "new_sqlite_classes": ["RateLimiter"]
++    }
++  ],
+   "observability": {
+     "enabled": true
+   }

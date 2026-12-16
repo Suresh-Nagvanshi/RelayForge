@@ -28,6 +28,7 @@ interface MockJob {
   locked_at: string | null;
   lease_expires_at: string | null;
   lock_owner: string | null;
+  lease_attempt_number?: number | null;
   last_http_status: number | null;
   last_error: string | null;
   next_retry_at?: string | null;
@@ -79,6 +80,51 @@ function createStatefulMockDb(
         return null;
       },
       async run() {
+        if (sql.includes("SET status = 'processing'") && !sql.includes('attempt_count = attempt_count + 1')) {
+          if (options.failOnClaim) {
+            throw new Error('D1 connection error');
+          }
+          const [lockedAt, leaseExpiresAt, lockOwner, updatedAt, jobId, nowCheck] = bound as [
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+          ];
+          const job = jobs.find(
+            (j) =>
+              j.id === jobId &&
+              j.attempt_count < j.max_attempts &&
+              (j.status === 'queued' ||
+                (j.status === 'retrying' &&
+                  (j.next_retry_at === null || j.next_retry_at === undefined || j.next_retry_at <= nowCheck))),
+          );
+          if (!job) return { meta: { changes: 0 } };
+          job.status = 'processing';
+          job.locked_at = lockedAt;
+          job.lease_expires_at = leaseExpiresAt;
+          job.lock_owner = lockOwner;
+          job.lease_attempt_number = job.attempt_count + 1;
+          job.updated_at = updatedAt;
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes('SET attempt_count = attempt_count + 1') && !sql.includes("SET status = 'processing'")) {
+          const [jobId, lockOwner, nowIso] = bound as [string, string, string];
+          const job = jobs.find(
+            (j) =>
+              j.id === jobId &&
+              j.status === 'processing' &&
+              j.lock_owner === lockOwner &&
+              j.attempt_count < j.max_attempts &&
+              j.lease_attempt_number === j.attempt_count + 1 &&
+              j.lease_expires_at !== null &&
+              j.lease_expires_at > nowIso,
+          );
+          if (!job) return { meta: { changes: 0 } };
+          job.attempt_count += 1;
+          return { meta: { changes: 1 } };
+        }
         if (sql.includes("SET status = 'processing'")) {
           if (options.failOnClaim) {
             throw new Error('D1 connection error');
@@ -114,17 +160,18 @@ function createStatefulMockDb(
             (j) => j.id === jobId && j.status === 'processing' && j.lock_owner === lockOwner,
           );
           if (!job) return { meta: { changes: 0 } };
+          const targetAttemptNum = job.lease_attempt_number;
           const duplicate = attempts.some(
-            (a) => a.job_id === job.id && a.attempt_number === job.attempt_count,
+            (a) => a.job_id === job.id && a.attempt_number === targetAttemptNum,
           );
-          if (duplicate) {
+          if (duplicate || targetAttemptNum === null || targetAttemptNum === undefined) {
             throw new Error('UNIQUE constraint failed: delivery_attempts.job_id, delivery_attempts.attempt_number');
           }
           attempts.push({
             id: attemptId,
             job_id: job.id,
             tenant_id: job.tenant_id,
-            attempt_number: job.attempt_count,
+            attempt_number: targetAttemptNum,
             status: 'claimed',
             http_status: null,
             response_body_snippet: null,
@@ -264,6 +311,15 @@ function createStatefulMockDb(
   } as unknown as D1Database;
 }
 
+function allowingRateLimiter() {
+  return {
+    idFromName: (name: string) => name as unknown as DurableObjectId,
+    get: () => ({
+      consume: async () => ({ allowed: true, retryAfterMs: 0 }),
+    }),
+  } as unknown as WebhookBindings['RATE_LIMITER'];
+}
+
 function makeBatch(bodies: unknown[]) {
   const messages = bodies.map((body, idx) => ({
     id: `msg_${idx}`,
@@ -307,6 +363,7 @@ function makeJob(overrides: Partial<MockJob> = {}): MockJob {
     locked_at: null,
     lease_expires_at: null,
     lock_owner: null,
+    lease_attempt_number: null,
     last_http_status: null,
     last_error: null,
     queue_published_at: '2026-12-16T00:00:00.000Z',
@@ -326,7 +383,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      { DB: db, RATE_LIMITER: allowingRateLimiter() } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -352,7 +409,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      { DB: db, RATE_LIMITER: allowingRateLimiter() } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -375,6 +432,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
       {
         DB: db,
         WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+        RATE_LIMITER: allowingRateLimiter(),
       } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
@@ -396,7 +454,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      { DB: db, RATE_LIMITER: allowingRateLimiter() } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -422,6 +480,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
       {
         DB: db,
         WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+        RATE_LIMITER: allowingRateLimiter(),
       } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
@@ -442,7 +501,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      { DB: db, RATE_LIMITER: allowingRateLimiter() } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -460,7 +519,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      { DB: db, RATE_LIMITER: allowingRateLimiter() } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -479,7 +538,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      { DB: db, RATE_LIMITER: allowingRateLimiter() } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -494,7 +553,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      { DB: db, RATE_LIMITER: allowingRateLimiter() } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -510,7 +569,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      { DB: db, RATE_LIMITER: allowingRateLimiter() } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -568,6 +627,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
         {
           DB: db,
           WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+          RATE_LIMITER: allowingRateLimiter(),
         } as WebhookBindings,
         new DeliveryService(fetchMock as unknown as typeof fetch),
       );
@@ -593,6 +653,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
         {
           DB: db,
           WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+          RATE_LIMITER: allowingRateLimiter(),
         } as WebhookBindings,
         new DeliveryService(fetchMock as unknown as typeof fetch),
       );
@@ -616,6 +677,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
       {
         DB: db,
         WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+        RATE_LIMITER: allowingRateLimiter(),
       } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
@@ -652,6 +714,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
       {
         DB: db,
         WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+        RATE_LIMITER: allowingRateLimiter(),
       } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
@@ -677,7 +740,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     await handleWebhookQueue(
       batch,
-      { DB: db } as WebhookBindings,
+      { DB: db, RATE_LIMITER: allowingRateLimiter() } as WebhookBindings,
       new DeliveryService(fetchMock as unknown as typeof fetch),
     );
 
@@ -704,6 +767,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
         {
           DB: db,
           WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+          RATE_LIMITER: allowingRateLimiter(),
         } as WebhookBindings,
         new DeliveryService(fetchMock as unknown as typeof fetch),
       );
@@ -732,6 +796,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     const env = {
       DB: db,
       WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+      RATE_LIMITER: allowingRateLimiter(),
     } as WebhookBindings;
 
     // Attempt 1 -> 500 -> retrying (2s)
@@ -777,6 +842,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     const env = {
       DB: db,
       WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+      RATE_LIMITER: allowingRateLimiter(),
     } as WebhookBindings;
 
     // Attempt 1 -> network error -> retrying (2s)
@@ -816,6 +882,7 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     const env = {
       DB: db,
       WEBHOOK_QUEUE: { send: queueSend } as unknown as Queue<WebhookQueueMessage>,
+      RATE_LIMITER: allowingRateLimiter(),
     } as WebhookBindings;
 
     for (let i = 0; i < 4; i++) {

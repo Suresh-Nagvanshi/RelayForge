@@ -58,15 +58,61 @@ export async function handleWebhookQueue(
       const lockedAt = now.toISOString();
       const leaseExpiresAt = new Date(now.getTime() + LEASE_DURATION_MS).toISOString();
 
-      const claimed = await jobsRepo.claimJobAndCreateAttempt({
+      // Phase 1: Acquire processing lease without incrementing attempt_count
+      const leaseAcquired = await jobsRepo.acquireProcessingLease({
         jobId: job.id,
-        attemptId,
         lockOwner,
         lockedAt,
         leaseExpiresAt,
       });
 
-      if (!claimed) {
+      if (!leaseAcquired) {
+        message.ack();
+        continue;
+      }
+
+      // Check per-hostname Durable Object rate limiter before creating an attempt (fail closed)
+      const doId = env.RATE_LIMITER.idFromName(destination.normalized_hostname);
+      const limiter = env.RATE_LIMITER.get(doId);
+      const decision = await limiter.consume(now.getTime());
+
+      if (!decision.allowed) {
+        const retryNow = new Date();
+        const nextRetryAt = new Date(retryNow.getTime() + decision.retryAfterMs).toISOString();
+        const released = await jobsRepo.releaseRateLimitedLease({
+          jobId: job.id,
+          lockOwner,
+          nextRetryAt,
+          updatedAt: retryNow.toISOString(),
+        });
+
+        if (released) {
+          const delaySeconds = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+          if (Number.isInteger(delaySeconds) && delaySeconds <= 86_400) {
+            try {
+              await env.WEBHOOK_QUEUE.send({ jobId: job.id }, { delaySeconds });
+            } catch (err) {
+              console.error(
+                `[consumer] rate-limit delayed publish failed for job ${job.id}; Cron will recover`,
+                err,
+              );
+            }
+          }
+        }
+
+        message.ack();
+        continue;
+      }
+
+      // Phase 2: Atomically increment attempt_count and create delivery_attempts record
+      const attemptCreated = await jobsRepo.createAttemptForLease({
+        jobId: job.id,
+        attemptId,
+        lockOwner,
+        nowIso: new Date().toISOString(),
+      });
+
+      if (!attemptCreated) {
         message.ack();
         continue;
       }

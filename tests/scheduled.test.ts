@@ -174,6 +174,7 @@ describe('Scheduled Cron Handler (Stage 5C-C-B)', () => {
         locked_at: '2026-12-16T12:08:30.000Z' as string | null,
         lease_expires_at: '2026-12-16T12:09:00.000Z' as string | null,
         lock_owner: 'dead_worker' as string | null,
+        lease_attempt_number: 1 as number | null,
         last_http_status: null as number | null,
         last_error: null as string | null,
         queue_published_at: null as string | null,
@@ -258,13 +259,14 @@ describe('Scheduled Cron Handler (Stage 5C-C-B)', () => {
           },
           async run() {
             if (sql.includes('UPDATE webhook_jobs') && sql.includes('AND lock_owner = ?') && sql.includes('dead_lettered_at')) {
-              const [nextStatus, deadLetteredAt, completedAt, updatedAt, jobId, expectedLockOwner, nowIso] =
-                bound as [string, string | null, string | null, string, string, string, string];
+              const [nextStatus, deadLetteredAt, completedAt, updatedAt, jobId, expectedLockOwner, expectedLeaseAttemptNumber, nowIso] =
+                bound as [string, string | null, string | null, string, string, string, number, string];
               const job = jobs.find(
                 (j) =>
                   j.id === jobId &&
                   j.status === 'processing' &&
                   j.lock_owner === expectedLockOwner &&
+                  j.lease_attempt_number === expectedLeaseAttemptNumber &&
                   j.lease_expires_at !== null &&
                   j.lease_expires_at < nowIso,
               );
@@ -273,6 +275,7 @@ describe('Scheduled Cron Handler (Stage 5C-C-B)', () => {
               job.locked_at = null;
               job.lease_expires_at = null;
               job.lock_owner = null;
+              job.lease_attempt_number = null;
               job.dead_lettered_at = job.dead_lettered_at ?? deadLetteredAt;
               job.completed_at = job.completed_at ?? completedAt;
               job.updated_at = updatedAt;

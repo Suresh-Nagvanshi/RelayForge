@@ -16,6 +16,8 @@ interface MockJob {
   locked_at: string | null;
   lease_expires_at: string | null;
   lock_owner: string | null;
+  lease_attempt_number?: number | null;
+  next_retry_at?: string | null;
   last_http_status: number | null;
   last_error: string | null;
   queue_published_at: string | null;
@@ -30,6 +32,7 @@ interface MockAttempt {
   tenant_id: string;
   attempt_number: number;
   status: string;
+  http_status?: number | null;
   error_message: string | null;
   started_at: string | null;
   completed_at: string | null;
@@ -74,7 +77,56 @@ function createRecoveryMockDb(
         return null;
       },
       async run() {
-        if (sql.includes('UPDATE webhook_jobs') && sql.includes('AND lock_owner = ?')) {
+        if (sql.includes('next_retry_at = ?') && sql.includes('lease_attempt_number = ?')) {
+          const [
+            nextStatus,
+            httpStatus,
+            errorMessage,
+            nextRetryAt,
+            deadLetteredAt,
+            completedAt,
+            updatedAt,
+            jobId,
+            expectedLockOwner,
+            expectedLeaseAttemptNumber,
+            nowIso,
+          ] = bound as [
+            string,
+            number | null,
+            string | null,
+            string | null,
+            string | null,
+            string | null,
+            string,
+            string,
+            string,
+            number,
+            string,
+          ];
+          const job = jobs.find(
+            (j) =>
+              j.id === jobId &&
+              j.status === 'processing' &&
+              j.lock_owner === expectedLockOwner &&
+              (j.lease_attempt_number === expectedLeaseAttemptNumber) &&
+              j.lease_expires_at !== null &&
+              j.lease_expires_at < nowIso,
+          );
+          if (!job) return { meta: { changes: 0 } };
+          job.status = nextStatus;
+          job.last_http_status = httpStatus;
+          job.last_error = errorMessage;
+          job.next_retry_at = nextRetryAt;
+          job.locked_at = null;
+          job.lease_expires_at = null;
+          job.lock_owner = null;
+          job.lease_attempt_number = null;
+          job.dead_lettered_at = job.dead_lettered_at ?? deadLetteredAt;
+          job.completed_at = job.completed_at ?? completedAt;
+          job.updated_at = updatedAt;
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes('UPDATE webhook_jobs') && sql.includes('AND lock_owner = ?') && sql.includes('dead_lettered_at')) {
           const [
             nextStatus,
             deadLetteredAt,
@@ -82,14 +134,16 @@ function createRecoveryMockDb(
             updatedAt,
             jobId,
             expectedLockOwner,
+            expectedLeaseAttemptNumber,
             nowIso,
-          ] = bound as [string, string | null, string | null, string, string, string, string];
+          ] = bound as [string, string | null, string | null, string, string, string, number, string];
 
           const job = jobs.find(
             (j) =>
               j.id === jobId &&
               j.status === 'processing' &&
               j.lock_owner === expectedLockOwner &&
+              (j.lease_attempt_number === expectedLeaseAttemptNumber) &&
               j.lease_expires_at !== null &&
               j.lease_expires_at < nowIso,
           );
@@ -98,8 +152,35 @@ function createRecoveryMockDb(
           job.locked_at = null;
           job.lease_expires_at = null;
           job.lock_owner = null;
+          job.lease_attempt_number = null;
           job.dead_lettered_at = job.dead_lettered_at ?? deadLetteredAt;
           job.completed_at = job.completed_at ?? completedAt;
+          job.updated_at = updatedAt;
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes('UPDATE webhook_jobs') && sql.includes("SET status = 'retrying'") && sql.includes('AND lock_owner = ?')) {
+          const [updatedAt, jobId, expectedLockOwner, expectedLeaseAttemptNumber, nowIso] = bound as [
+            string,
+            string,
+            string,
+            number,
+            string,
+          ];
+          const job = jobs.find(
+            (j) =>
+              j.id === jobId &&
+              j.status === 'processing' &&
+              j.lock_owner === expectedLockOwner &&
+              (j.lease_attempt_number === expectedLeaseAttemptNumber) &&
+              j.lease_expires_at !== null &&
+              j.lease_expires_at < nowIso,
+          );
+          if (!job) return { meta: { changes: 0 } };
+          job.status = 'retrying';
+          job.locked_at = null;
+          job.lease_expires_at = null;
+          job.lock_owner = null;
+          job.lease_attempt_number = null;
           job.updated_at = updatedAt;
           return { meta: { changes: 1 } };
         }
@@ -170,6 +251,7 @@ function makeProcessingJob(overrides: Partial<MockJob> = {}): MockJob {
     locked_at: '2026-12-16T12:08:30.000Z',
     lease_expires_at: EXPIRED,
     lock_owner: 'owner_1',
+    lease_attempt_number: overrides.attempt_count ?? 1,
     last_http_status: null,
     last_error: null,
     queue_published_at: '2026-12-16T12:08:00.000Z',
@@ -343,6 +425,7 @@ describe('LeaseRecoveryService (Stage 4.1)', () => {
     const recovered = await jobsRepo.recoverExpiredJobAndAttempt({
       jobId: 'job_1',
       expectedLockOwner: 'owner_1',
+      expectedLeaseAttemptNumber: 1,
       nowIso: NOW.toISOString(),
       nextStatus: 'retrying',
       attemptId: 'att_1',
@@ -378,5 +461,234 @@ describe('LeaseRecoveryService (Stage 4.1)', () => {
     expect(jobs[0].status).toBe('processing');
     expect(jobs[0].lock_owner).toBe('owner_1');
     expect(attempts[0].status).toBe('in_progress');
+  });
+
+  it('9. recovers Phase 1 crash on first attempt (no attempt record) without error', async () => {
+    const jobs = [makeProcessingJob({ attempt_count: 0, max_attempts: 4 })];
+    const attempts: MockAttempt[] = [];
+    const db = createRecoveryMockDb(jobs, attempts);
+    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
+
+    const result = await service.recoverExpiredLeases(NOW);
+
+    expect(result.recoveredToRetrying).toBe(1);
+    expect(jobs[0].status).toBe('retrying');
+    expect(jobs[0].lock_owner).toBeNull();
+    expect(jobs[0].attempt_count).toBe(0);
+    expect(attempts).toHaveLength(0);
+  });
+
+  it('10. recovers Phase 1 crash after a historical attempt without modifying the historical attempt', async () => {
+    const jobs = [
+      makeProcessingJob({
+        attempt_count: 1,
+        lease_attempt_number: 2,
+        max_attempts: 4,
+      }),
+    ];
+    const attempts: MockAttempt[] = [
+      {
+        id: 'att_1',
+        job_id: 'job_1',
+        tenant_id: 'tenant_1',
+        attempt_number: 1,
+        status: 'failed',
+        http_status: 503,
+        error_message: 'HTTP 503',
+        started_at: '2026-12-16T12:00:00.000Z',
+        completed_at: '2026-12-16T12:00:01.000Z',
+      },
+    ];
+    const db = createRecoveryMockDb(jobs, attempts);
+    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
+
+    const result = await service.recoverExpiredLeases(NOW);
+
+    expect(result.recoveredToRetrying).toBe(1);
+    expect(jobs[0].status).toBe('retrying');
+    expect(jobs[0].lock_owner).toBeNull();
+    expect(attempts[0].status).toBe('failed');
+    expect(attempts[0].error_message).toBe('HTTP 503');
+  });
+
+  it('11. reconciles completed success attempt without re-queueing', async () => {
+    const jobs = [makeProcessingJob({ attempt_count: 1, max_attempts: 4 })];
+    const attempts: MockAttempt[] = [
+      {
+        id: 'att_1',
+        job_id: 'job_1',
+        tenant_id: 'tenant_1',
+        attempt_number: 1,
+        status: 'success',
+        http_status: 200,
+        error_message: null,
+        started_at: '2026-12-16T12:08:31.000Z',
+        completed_at: '2026-12-16T12:08:32.000Z',
+      },
+    ];
+    const db = createRecoveryMockDb(jobs, attempts);
+    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
+
+    const result = await service.recoverExpiredLeases(NOW);
+
+    expect(result.recoveredToRetrying).toBe(0);
+    expect(jobs[0].status).toBe('success');
+    expect(jobs[0].last_http_status).toBe(200);
+    expect(jobs[0].completed_at).toBe(NOW.toISOString());
+    expect(jobs[0].lock_owner).toBeNull();
+  });
+
+  it('12. reconciles completed permanent 400 as failed and 500/429/timeout/unknown as retrying', async () => {
+    const cases = [
+      { status: 'failed', http_status: 400, expectedJobStatus: 'failed' },
+      { status: 'failed', http_status: 500, expectedJobStatus: 'retrying' },
+      { status: 'rate_limited', http_status: 429, expectedJobStatus: 'retrying' },
+      { status: 'timeout', http_status: null, expectedJobStatus: 'retrying' },
+      { status: 'unknown', http_status: null, expectedJobStatus: 'retrying' },
+    ];
+
+    for (const c of cases) {
+      const jobs = [makeProcessingJob({ attempt_count: 1, max_attempts: 4 })];
+      const attempts: MockAttempt[] = [
+        {
+          id: 'att_1',
+          job_id: 'job_1',
+          tenant_id: 'tenant_1',
+          attempt_number: 1,
+          status: c.status,
+          http_status: c.http_status,
+          error_message: 'err',
+          started_at: '2026-12-16T12:08:31.000Z',
+          completed_at: '2026-12-16T12:08:32.000Z',
+        },
+      ];
+      const db = createRecoveryMockDb(jobs, attempts);
+      const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
+
+      await service.recoverExpiredLeases(NOW);
+      expect(jobs[0].status).toBe(c.expectedJobStatus);
+      expect(jobs[0].lock_owner).toBeNull();
+    }
+  });
+
+  it('13. skips inconsistent attempt_number > job.attempt_count without mutating', async () => {
+    const jobs = [makeProcessingJob({ attempt_count: 1, max_attempts: 4 })];
+    const attempts: MockAttempt[] = [
+      {
+        id: 'att_2',
+        job_id: 'job_1',
+        tenant_id: 'tenant_1',
+        attempt_number: 2,
+        status: 'failed',
+        http_status: 500,
+        error_message: 'HTTP 500',
+        started_at: '2026-12-16T12:08:31.000Z',
+        completed_at: '2026-12-16T12:08:32.000Z',
+      },
+    ];
+    const db = createRecoveryMockDb(jobs, attempts);
+    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
+
+    const result = await service.recoverExpiredLeases(NOW);
+    expect(result.skipped).toBe(1);
+    expect(jobs[0].status).toBe('processing');
+    expect(jobs[0].lock_owner).toBe('owner_1');
+  });
+
+  it('14. Phase 1 crash with lease_attempt_number = 2 after historical failed attempt 1 releases lease without modifying history', async () => {
+    const jobs = [
+      makeProcessingJob({
+        attempt_count: 1,
+        lease_attempt_number: 2,
+        max_attempts: 4,
+      }),
+    ];
+    const attempts: MockAttempt[] = [
+      {
+        id: 'att_1',
+        job_id: 'job_1',
+        tenant_id: 'tenant_1',
+        attempt_number: 1,
+        status: 'failed',
+        http_status: 500,
+        error_message: 'HTTP 500',
+        started_at: '2026-12-16T12:00:00.000Z',
+        completed_at: '2026-12-16T12:00:01.000Z',
+      },
+    ];
+    const db = createRecoveryMockDb(jobs, attempts);
+    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
+
+    const result = await service.recoverExpiredLeases(NOW);
+
+    expect(result.recoveredToRetrying).toBe(1);
+    expect(jobs[0].status).toBe('retrying');
+    expect(jobs[0].attempt_count).toBe(1);
+    expect(jobs[0].lease_attempt_number).toBeNull();
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0].status).toBe('failed');
+  });
+
+  it('15. Phase 1 crash with lease_attempt_number = 2 after historical success attempt 1 does not finalize as success', async () => {
+    const jobs = [
+      makeProcessingJob({
+        attempt_count: 1,
+        lease_attempt_number: 2,
+        max_attempts: 4,
+      }),
+    ];
+    const attempts: MockAttempt[] = [
+      {
+        id: 'att_1',
+        job_id: 'job_1',
+        tenant_id: 'tenant_1',
+        attempt_number: 1,
+        status: 'success',
+        http_status: 200,
+        error_message: null,
+        started_at: '2026-12-16T12:00:00.000Z',
+        completed_at: '2026-12-16T12:00:01.000Z',
+      },
+    ];
+    const db = createRecoveryMockDb(jobs, attempts);
+    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
+
+    const result = await service.recoverExpiredLeases(NOW);
+
+    expect(result.recoveredToRetrying).toBe(1);
+    expect(jobs[0].status).toBe('retrying');
+    expect(jobs[0].lease_attempt_number).toBeNull();
+    expect(attempts).toHaveLength(1);
+  });
+
+  it('16. skips legacy processing job with NULL lease_attempt_number without marking historical success', async () => {
+    const jobs = [
+      makeProcessingJob({
+        attempt_count: 1,
+        lease_attempt_number: null,
+        max_attempts: 4,
+      }),
+    ];
+    const attempts: MockAttempt[] = [
+      {
+        id: 'att_1',
+        job_id: 'job_1',
+        tenant_id: 'tenant_1',
+        attempt_number: 1,
+        status: 'success',
+        http_status: 200,
+        error_message: null,
+        started_at: '2026-12-16T12:00:00.000Z',
+        completed_at: '2026-12-16T12:00:01.000Z',
+      },
+    ];
+    const db = createRecoveryMockDb(jobs, attempts);
+    const service = new LeaseRecoveryService(new JobsRepository(db), new AttemptsRepository(db));
+
+    const result = await service.recoverExpiredLeases(NOW);
+
+    expect(result.skipped).toBe(1);
+    expect(jobs[0].status).toBe('processing');
+    expect(jobs[0].lock_owner).toBe('owner_1');
   });
 });

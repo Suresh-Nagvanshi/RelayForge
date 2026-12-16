@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import type { RateLimiter } from '../durable-objects/rate-limiter.js';
 import { apiKeyAuth, type AuthBindings, type AuthVariables } from '../middleware/auth.js';
 import { dispatchWebhookSchema } from '../middleware/validation.js';
 import { JobsRepository } from '../repositories/jobs.repository.js';
@@ -13,6 +14,7 @@ import {
 export interface WebhookBindings extends AuthBindings {
   DB: D1Database;
   WEBHOOK_QUEUE: Queue<WebhookQueueMessage>;
+  RATE_LIMITER: DurableObjectNamespace<RateLimiter>;
 }
 
 export const webhookRoutes = new Hono<{

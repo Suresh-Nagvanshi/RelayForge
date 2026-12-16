@@ -111,6 +111,7 @@ function createEnv(
     WEBHOOK_QUEUE: {
       send: vi.fn(queueImpl ?? (async () => {})),
     } as unknown as Queue<{ jobId: string }>,
+    RATE_LIMITER: {} as WebhookBindings['RATE_LIMITER'],
   };
 }
 
