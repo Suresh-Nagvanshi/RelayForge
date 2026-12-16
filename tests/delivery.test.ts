@@ -29,6 +29,7 @@ interface MockJob {
   lock_owner: string | null;
   last_http_status: number | null;
   last_error: string | null;
+  next_retry_at?: string | null;
   queue_published_at: string | null;
   completed_at: string | null;
   updated_at: string | null;
@@ -168,8 +169,9 @@ function createStatefulMockDb(
           return { meta: { changes: 1 } };
         }
         if (sql.includes("SET status = 'retrying'")) {
-          const [httpStatus, errorMessage, updatedAt, jobId, lockOwner] = bound as [
+          const [httpStatus, errorMessage, nextRetryAt, updatedAt, jobId, lockOwner] = bound as [
             number | null,
+            string,
             string,
             string,
             string,
@@ -182,6 +184,7 @@ function createStatefulMockDb(
           job.status = 'retrying';
           job.last_http_status = httpStatus;
           job.last_error = errorMessage;
+          job.next_retry_at = nextRetryAt;
           job.locked_at = null;
           job.lease_expires_at = null;
           job.lock_owner = null;
@@ -360,7 +363,26 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
 
     expect(jobs[0].status).toBe('retrying');
     expect(jobs[0].last_http_status).toBe(503);
+    expect(jobs[0].next_retry_at).toBeTruthy();
     expect(attempts[0].status).toBe('failed');
+    expect(messages[0].ack).toHaveBeenCalledTimes(1);
+  });
+
+  it('4b. transitions to dead_letter on attempt 4 without setting next_retry_at', async () => {
+    const jobs = [makeJob({ attempt_count: 3, max_attempts: 4, next_retry_at: null })];
+    const attempts: MockAttempt[] = [];
+    const db = createStatefulMockDb([baseDest], jobs, attempts);
+    const fetchMock = vi.fn(async () => new Response('server error', { status: 503 }));
+    const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+
+    await handleWebhookQueue(
+      batch,
+      { DB: db } as WebhookBindings,
+      new DeliveryService(fetchMock as unknown as typeof fetch),
+    );
+
+    expect(jobs[0].status).toBe('dead_letter');
+    expect(jobs[0].next_retry_at).toBeNull();
     expect(messages[0].ack).toHaveBeenCalledTimes(1);
   });
 

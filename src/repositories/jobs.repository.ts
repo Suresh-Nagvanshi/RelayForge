@@ -246,6 +246,7 @@ export class JobsRepository {
     lockOwner: string;
     httpStatus: number | null;
     errorMessage: string;
+    nextRetryAt: string;
     updatedAt: string;
   }): Promise<boolean> {
     const result = await this.db
@@ -254,6 +255,7 @@ export class JobsRepository {
          SET status = 'retrying',
              last_http_status = ?,
              last_error = ?,
+             next_retry_at = ?,
              locked_at = NULL,
              lease_expires_at = NULL,
              lock_owner = NULL,
@@ -263,6 +265,7 @@ export class JobsRepository {
       .bind(
         params.httpStatus,
         params.errorMessage,
+        params.nextRetryAt,
         params.updatedAt,
         params.jobId,
         params.lockOwner,

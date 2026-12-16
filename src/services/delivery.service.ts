@@ -20,6 +20,7 @@ export interface DeliveryResult {
   attemptStatus: DeliveryAttemptOutcome;
   retryable: boolean;
   httpStatus: number | null;
+  retryAfterHeader: string | null;
   responseBodySnippet: string | null;
   errorMessage: string | null;
   durationMs: number;
@@ -58,6 +59,7 @@ export class DeliveryService {
         attemptStatus: 'failed',
         retryable: false,
         httpStatus: null,
+        retryAfterHeader: null,
         responseBodySnippet: null,
         errorMessage: urlCheck.error ?? 'Invalid destination URL',
         durationMs: 0,
@@ -96,6 +98,7 @@ export class DeliveryService {
         attemptStatus,
         retryable,
         httpStatus: response.status,
+        retryAfterHeader: response.headers.get('Retry-After'),
         responseBodySnippet: snippet,
         errorMessage: attemptStatus === 'success' ? null : `HTTP ${response.status}`,
         durationMs,
@@ -110,6 +113,7 @@ export class DeliveryService {
           attemptStatus: 'timeout',
           retryable: true,
           httpStatus: null,
+          retryAfterHeader: null,
           responseBodySnippet: null,
           errorMessage: `Request timed out after ${timeoutMs}ms`,
           durationMs,
@@ -120,6 +124,7 @@ export class DeliveryService {
         attemptStatus: 'unknown',
         retryable: true,
         httpStatus: null,
+        retryAfterHeader: null,
         responseBodySnippet: null,
         errorMessage:
           err instanceof Error ? err.message.slice(0, 512) : 'Unknown transport error',

@@ -5,6 +5,7 @@ import type { WebhookBindings } from '../routes/webhook.routes.js';
 import { DeliveryService } from '../services/delivery.service.js';
 import type { WebhookQueueMessage } from '../services/ingestion.service.js';
 import { decideNextJobState } from '../services/retry.service.js';
+import { calculateRetryDelayMs } from '../utils/backoff.js';
 
 const queueMessageSchema = z.object({
   jobId: z.string().min(1),
@@ -103,11 +104,25 @@ export async function handleWebhookQueue(
           completedAt,
         });
       } else if (nextState === 'retrying') {
+        const retryNow = new Date();
+        const delayMs = calculateRetryDelayMs({
+          attemptCount: currentAttemptCount,
+          maxAttempts: job.max_attempts,
+          retryAfterHeader: result.retryAfterHeader,
+          now: retryNow,
+        });
+        if (delayMs === null) {
+          throw new Error(
+            `Unexpected null retry delay for job ${job.id} on attempt ${currentAttemptCount}`,
+          );
+        }
+        const nextRetryAt = new Date(retryNow.getTime() + delayMs).toISOString();
         await jobsRepo.finalizeJobRetrying({
           jobId: job.id,
           lockOwner,
           httpStatus: result.httpStatus,
           errorMessage: result.errorMessage ?? 'Delivery failed; scheduled for retry',
+          nextRetryAt,
           updatedAt: completedAt,
         });
       } else if (nextState === 'dead_letter') {
