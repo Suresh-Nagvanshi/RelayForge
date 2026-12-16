@@ -1,4 +1,5 @@
 import { validateDestinationUrl } from '../utils/url-validator.js';
+import { signPayload } from './signing.service.js';
 
 export type DeliveryAttemptOutcome =
   | 'success'
@@ -8,11 +9,13 @@ export type DeliveryAttemptOutcome =
   | 'unknown';
 
 export interface DeliveryRequest {
+  jobId: string;
   attemptId: string;
   destinationUrl: string;
   eventId: string;
   eventType: string;
   payloadJson: string;
+  signingSecret?: string | null;
   timeoutMs?: number;
 }
 
@@ -66,18 +69,28 @@ export class DeliveryService {
       };
     }
 
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-RelayForge-Delivery-Id': req.jobId,
+      'X-RelayForge-Attempt-Id': req.attemptId,
+      'X-RelayForge-Event-Id': req.eventId,
+      'X-RelayForge-Event-Type': req.eventType,
+    };
+
+    if (req.signingSecret) {
+      const timestampSeconds = Math.floor(Date.now() / 1000);
+      const signature = await signPayload(req.signingSecret, timestampSeconds, req.payloadJson);
+      headers['X-RelayForge-Timestamp'] = String(timestampSeconds);
+      headers['X-RelayForge-Signature'] = signature;
+    }
+
     const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const startMs = Date.now();
 
     try {
       const response = await this.fetchFn(req.destinationUrl, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-RelayForge-Delivery-Id': req.attemptId,
-          'X-RelayForge-Event-Id': req.eventId,
-          'X-RelayForge-Event-Type': req.eventType,
-        },
+        headers,
         body: req.payloadJson,
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),

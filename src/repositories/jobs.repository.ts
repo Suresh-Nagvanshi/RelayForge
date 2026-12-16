@@ -3,6 +3,7 @@ export interface DestinationRecord {
   tenant_id: string;
   url: string;
   normalized_hostname: string;
+  signing_secret_encrypted?: string;
   max_attempts: number;
   is_active: number;
 }
@@ -127,7 +128,7 @@ export class JobsRepository {
   ): Promise<DestinationRecord | null> {
     return this.db
       .prepare(
-        `SELECT id, tenant_id, url, normalized_hostname, max_attempts, is_active
+        `SELECT id, tenant_id, url, normalized_hostname, signing_secret_encrypted, max_attempts, is_active
          FROM webhook_destinations
          WHERE id = ? AND tenant_id = ?
          LIMIT 1`,

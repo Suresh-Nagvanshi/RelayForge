@@ -15,6 +15,7 @@ export interface WebhookBindings extends AuthBindings {
   DB: D1Database;
   WEBHOOK_QUEUE: Queue<WebhookQueueMessage>;
   RATE_LIMITER: DurableObjectNamespace<RateLimiter>;
+  SIGNING_MASTER_KEY?: string;
 }
 
 export const webhookRoutes = new Hono<{

@@ -4,6 +4,7 @@ import { decideNextJobState } from '../src/services/retry.service.js';
 import { calculateRetryDelayMs, parseRetryAfterMs } from '../src/utils/backoff.js';
 
 const baseReq = {
+  jobId: 'job_1',
   attemptId: 'att_1',
   destinationUrl: 'https://example.com/webhook',
   eventId: 'evt_1',

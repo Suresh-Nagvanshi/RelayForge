@@ -5,6 +5,7 @@ import type { WebhookBindings } from '../routes/webhook.routes.js';
 import { DeliveryService } from '../services/delivery.service.js';
 import type { WebhookQueueMessage } from '../services/ingestion.service.js';
 import { decideNextJobState } from '../services/retry.service.js';
+import { decryptSecret } from '../services/signing.service.js';
 import { calculateRetryDelayMs } from '../utils/backoff.js';
 
 const queueMessageSchema = z.object({
@@ -120,12 +121,66 @@ export async function handleWebhookQueue(
       const startedAt = new Date().toISOString();
       await attemptsRepo.markInProgress(attemptId, startedAt);
 
+      let signingSecret: string | null = null;
+      if (destination.signing_secret_encrypted && destination.signing_secret_encrypted.length > 0) {
+        if (!env.SIGNING_MASTER_KEY) {
+          const completedAt = new Date().toISOString();
+          await attemptsRepo.completeAttempt({
+            attemptId,
+            status: 'failed',
+            httpStatus: null,
+            responseBodySnippet: null,
+            errorMessage: 'Missing SIGNING_MASTER_KEY for signed destination',
+            completedAt,
+            durationMs: 0,
+          });
+          await jobsRepo.finalizeJobFailure({
+            jobId: job.id,
+            lockOwner,
+            httpStatus: null,
+            errorMessage: 'Missing SIGNING_MASTER_KEY for signed destination',
+            completedAt,
+          });
+          message.ack();
+          continue;
+        }
+
+        try {
+          signingSecret = await decryptSecret(
+            destination.signing_secret_encrypted,
+            env.SIGNING_MASTER_KEY,
+          );
+        } catch {
+          const completedAt = new Date().toISOString();
+          await attemptsRepo.completeAttempt({
+            attemptId,
+            status: 'failed',
+            httpStatus: null,
+            responseBodySnippet: null,
+            errorMessage: 'Failed to decrypt destination signing secret',
+            completedAt,
+            durationMs: 0,
+          });
+          await jobsRepo.finalizeJobFailure({
+            jobId: job.id,
+            lockOwner,
+            httpStatus: null,
+            errorMessage: 'Failed to decrypt destination signing secret',
+            completedAt,
+          });
+          message.ack();
+          continue;
+        }
+      }
+
       const result = await deliveryService.deliver({
+        jobId: job.id,
         attemptId,
         destinationUrl: destination.url,
         eventId: job.event_id,
         eventType: job.event_type,
         payloadJson: job.payload_json,
+        signingSecret,
       });
 
       const completedAt = new Date().toISOString();

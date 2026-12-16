@@ -3,6 +3,7 @@ import { JobsRepository } from '../src/repositories/jobs.repository.js';
 import type { WebhookBindings } from '../src/routes/webhook.routes.js';
 import { DeliveryService } from '../src/services/delivery.service.js';
 import type { WebhookQueueMessage } from '../src/services/ingestion.service.js';
+import { encryptSecret, verifySignature } from '../src/services/signing.service.js';
 import * as backoff from '../src/utils/backoff.js';
 import { handleWebhookQueue } from '../src/workers/webhook.consumer.js';
 
@@ -905,5 +906,74 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     expect(jobs[0].last_error).toBe('HTTP 500');
     expect(jobs[0].completed_at).not.toBeNull();
     expect(queueSend).toHaveBeenCalledTimes(3);
+  });
+
+  it('22. signed destination attaches HMAC headers, stable Delivery-Id, and unique Attempt-Id', async () => {
+    const masterKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const secret = 'whsec_live_123';
+    const encrypted = await encryptSecret(secret, masterKey);
+    const signedDest = { ...baseDest, signing_secret_encrypted: encrypted };
+    const jobs = [makeJob()];
+    const attempts: MockAttempt[] = [];
+    const db = createStatefulMockDb([signedDest], jobs, attempts);
+
+    const capturedHeaders: Record<string, string>[] = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      capturedHeaders.push(init?.headers as Record<string, string>);
+      return new Response('ok', { status: 200 });
+    });
+
+    const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+    await handleWebhookQueue(
+      batch,
+      {
+        DB: db,
+        WEBHOOK_QUEUE: { send: vi.fn() } as unknown as Queue<WebhookQueueMessage>,
+        RATE_LIMITER: allowingRateLimiter(),
+        SIGNING_MASTER_KEY: masterKey,
+      } as WebhookBindings,
+      new DeliveryService(fetchMock as unknown as typeof fetch),
+    );
+
+    expect(messages[0].ack).toHaveBeenCalledTimes(1);
+    expect(capturedHeaders).toHaveLength(1);
+    const h = capturedHeaders[0];
+    expect(h['X-RelayForge-Delivery-Id']).toBe('job_1');
+    expect(h['X-RelayForge-Attempt-Id']).toBe(attempts[0].id);
+    expect(h['X-RelayForge-Timestamp']).toMatch(/^\d+$/);
+    expect(h['X-RelayForge-Signature']).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
+
+    const ts = Number.parseInt(h['X-RelayForge-Timestamp'], 10);
+    const valid = await verifySignature(
+      secret,
+      ts,
+      jobs[0].payload_json,
+      h['X-RelayForge-Signature'],
+    );
+    expect(valid).toBe(true);
+  });
+
+  it('23. missing SIGNING_MASTER_KEY or corrupt secret fails closed without calling fetch', async () => {
+    const signedDest = { ...baseDest, signing_secret_encrypted: 'v1:invalid:cipher' };
+    const jobs = [makeJob()];
+    const attempts: MockAttempt[] = [];
+    const db = createStatefulMockDb([signedDest], jobs, attempts);
+    const fetchMock = vi.fn();
+
+    const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+    await handleWebhookQueue(
+      batch,
+      {
+        DB: db,
+        WEBHOOK_QUEUE: { send: vi.fn() } as unknown as Queue<WebhookQueueMessage>,
+        RATE_LIMITER: allowingRateLimiter(),
+      } as WebhookBindings,
+      new DeliveryService(fetchMock as unknown as typeof fetch),
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(jobs[0].status).toBe('failed');
+    expect(attempts[0].status).toBe('failed');
+    expect(messages[0].ack).toHaveBeenCalledTimes(1);
   });
 });
