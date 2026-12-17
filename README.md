@@ -213,7 +213,7 @@ curl -X POST https://relayforge.iamsureshnagvanshi.workers.dev/api/webhooks/disp
 
 - **Authentication**: Constant-time-style XOR comparison over SHA-256 digests; fails closed with `HTTP 500` on missing/malformed `API_KEYS`.
 - **Tenant Isolation**: `tenantId` is derived solely from `API_KEYS` and enforced by D1 composite foreign keys.
-- **Secret Encryption & Signing**: `AES-256-GCM` at rest (`SIGNING_MASTER_KEY`) and `HMAC-SHA256` (`X-RelayForge-Signature: t=<ts>,v1=<hex>`) over `${timestamp}.${exactRawBody}`. See [docs/architecture.md](file:///d:/relayforge/docs/architecture.md) for receiver verification.
+- **Secret Encryption & Signing**: `AES-256-GCM` at rest (`SIGNING_MASTER_KEY`) and `HMAC-SHA256` (`X-RelayForge-Signature: t=<ts>,v1=<hex>`) over `${timestamp}.${exactRawBody}`. See [docs/architecture.md](docs/architecture.md) for receiver verification.
 - **SSRF Protection**: Rejects non-HTTPS, non-443 ports, embedded credentials, `localhost`, private/reserved IPv4, and special-purpose IPv6 ranges.
 
 ---
@@ -258,7 +258,7 @@ Live Worker URL: `https://relayforge.iamsureshnagvanshi.workers.dev`
 ## Limitations and Future Improvements
 
 - **At-Least-Once Delivery**: RelayForge guarantees at-least-once delivery, not exactly-once external delivery. Receivers should deduplicate using `X-RelayForge-Delivery-Id`.
-- **DNS Rebinding**: Cloudflare Workers `fetch()` does not support connection pinning; complete DNS-rebinding protection requires controlled egress infrastructure (see [docs/architecture.md](file:///d:/relayforge/docs/architecture.md)).
+- **DNS Rebinding**: Cloudflare Workers `fetch()` does not support connection pinning; complete DNS-rebinding protection requires controlled egress infrastructure (see [docs/architecture.md](docs/architecture.md)).
 - **`Retry-After` on Crash Recovery**: `Retry-After` headers are not persisted in `delivery_attempts`, so lease recovery uses exponential backoff fallback.
 
 ---

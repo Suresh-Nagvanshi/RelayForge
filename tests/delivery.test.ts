@@ -226,6 +226,7 @@ function createStatefulMockDb(
           job.locked_at = null;
           job.lease_expires_at = null;
           job.lock_owner = null;
+          job.lease_attempt_number = null;
           job.completed_at = completedAt;
           job.updated_at = updatedAt;
           return { meta: { changes: 1 } };
@@ -266,6 +267,7 @@ function createStatefulMockDb(
           job.locked_at = null;
           job.lease_expires_at = null;
           job.lock_owner = null;
+          job.lease_attempt_number = null;
           job.completed_at = completedAt;
           job.updated_at = updatedAt;
           void deadLetteredAt;
@@ -290,6 +292,7 @@ function createStatefulMockDb(
           job.locked_at = null;
           job.lease_expires_at = null;
           job.lock_owner = null;
+          job.lease_attempt_number = null;
           job.completed_at = completedAt;
           job.updated_at = updatedAt;
           return { meta: { changes: 1 } };
@@ -974,6 +977,32 @@ describe('Webhook Queue Consumer (Stage 4)', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(jobs[0].status).toBe('failed');
     expect(attempts[0].status).toBe('failed');
+    expect(messages[0].ack).toHaveBeenCalledTimes(1);
+  });
+
+  it('24. invalid persisted destination finalizes acquired lease as failed without leaving it processing', async () => {
+    const invalidDest = { ...baseDest, url: 'https://127.0.0.1/internal' };
+    const jobs = [makeJob()];
+    const attempts: MockAttempt[] = [];
+    const db = createStatefulMockDb([invalidDest], jobs, attempts);
+    const fetchMock = vi.fn();
+
+    const { batch, messages } = makeBatch([{ jobId: 'job_1' }]);
+    await handleWebhookQueue(
+      batch,
+      {
+        DB: db,
+        WEBHOOK_QUEUE: { send: vi.fn() } as unknown as Queue<WebhookQueueMessage>,
+        RATE_LIMITER: allowingRateLimiter(),
+      } as WebhookBindings,
+      new DeliveryService(fetchMock as unknown as typeof fetch),
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(jobs[0].status).toBe('failed');
+    expect(jobs[0].lock_owner).toBeNull();
+    expect(jobs[0].lease_attempt_number).toBeNull();
+    expect(attempts).toHaveLength(0);
     expect(messages[0].ack).toHaveBeenCalledTimes(1);
   });
 });

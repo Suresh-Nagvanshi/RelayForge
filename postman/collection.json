@@ -1,0 +1,44 @@
+{
+  "info": {
+    "name": "RelayForge API",
+    "description": "Distributed Webhook Delivery Engine on Cloudflare Workers",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Dispatch Webhook",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{API_KEY}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"destinationUrl\": \"https://target-server.com/endpoint\",\n  \"eventId\": \"evt_{{$timestamp}}\",\n  \"eventType\": \"user.signup\",\n  \"payload\": {\n    \"event\": \"user.signup\",\n    \"userId\": \"usr_999\"\n  }\n}"
+        },
+        "url": {
+          "raw": "{{BASE_URL}}/api/webhooks/dispatch",
+          "host": ["{{BASE_URL}}"],
+          "path": ["api", "webhooks", "dispatch"]
+        }
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "BASE_URL",
+      "value": "https://relayforge.iamsureshnagvanshi.workers.dev"
+    },
+    {
+      "key": "API_KEY",
+      "value": "replace_with_your_api_key"
+    }
+  ]
+}

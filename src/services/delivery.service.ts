@@ -32,6 +32,48 @@ export interface DeliveryResult {
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_BODY_SNIPPET_LENGTH = 1024;
 
+async function readBoundedResponseSnippet(response: Response): Promise<string | null> {
+  if (!response.body) {
+    try {
+      const text = await response.text();
+      return text.slice(0, MAX_BODY_SNIPPET_LENGTH);
+    } catch {
+      return null;
+    }
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (totalBytes < MAX_BODY_SNIPPET_LENGTH) {
+      const { done, value } = await reader.read();
+      if (done || !value) {
+        break;
+      }
+      const remaining = MAX_BODY_SNIPPET_LENGTH - totalBytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(slice);
+      totalBytes += slice.byteLength;
+      if (totalBytes >= MAX_BODY_SNIPPET_LENGTH) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
+}
+
 function classifyHttpStatus(status: number): {
   attemptStatus: DeliveryAttemptOutcome;
   retryable: boolean;
@@ -101,13 +143,7 @@ export class DeliveryService {
       });
 
       const durationMs = Math.max(0, Date.now() - startMs);
-      let snippet: string | null = null;
-      try {
-        const text = await response.text();
-        snippet = text.slice(0, MAX_BODY_SNIPPET_LENGTH);
-      } catch {
-        snippet = null;
-      }
+      const snippet = await readBoundedResponseSnippet(response);
 
       const { attemptStatus, retryable } = classifyHttpStatus(response.status);
 

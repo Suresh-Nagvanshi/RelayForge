@@ -20,6 +20,7 @@ export async function handleWebhookQueue(
   batch: MessageBatch<WebhookQueueMessage>,
   env: WebhookBindings,
   deliveryService: DeliveryService = new DeliveryService(),
+  jitterFactor = 0,
 ): Promise<void> {
   const jobsRepo = new JobsRepository(env.DB);
   const attemptsRepo = new AttemptsRepository(env.DB);
@@ -75,6 +76,13 @@ export async function handleWebhookQueue(
 
       const urlCheck = validateDestinationUrl(destination.url);
       if (!urlCheck.valid || !urlCheck.normalizedHostname) {
+        await jobsRepo.finalizeJobFailure({
+          jobId: job.id,
+          lockOwner,
+          httpStatus: null,
+          errorMessage: urlCheck.error ?? 'Invalid destination URL',
+          completedAt: new Date().toISOString(),
+        });
         message.ack();
         continue;
       }
@@ -218,6 +226,7 @@ export async function handleWebhookQueue(
           maxAttempts: job.max_attempts,
           retryAfterHeader: result.retryAfterHeader,
           now: retryNow,
+          jitterFactor,
         });
         if (delayMs === null) {
           throw new Error(

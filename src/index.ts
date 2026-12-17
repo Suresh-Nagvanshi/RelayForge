@@ -60,7 +60,7 @@ export { app, RateLimiter };
 export default {
   fetch: app.fetch,
   async queue(batch: MessageBatch<WebhookQueueMessage>, env: WebhookBindings): Promise<void> {
-    await handleWebhookQueue(batch, env);
+    await handleWebhookQueue(batch, env, undefined, 0.1);
   },
   async scheduled(
     controller: ScheduledController,
