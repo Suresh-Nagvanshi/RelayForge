@@ -53,7 +53,10 @@ function classifyHttpStatus(status: number): {
 }
 
 export class DeliveryService {
-  constructor(private readonly fetchFn: typeof fetch = fetch) {}
+  constructor(
+    private readonly fetchFn: typeof fetch = (input, init) =>
+      globalThis.fetch(input, init),
+  ) {}
 
   async deliver(req: DeliveryRequest): Promise<DeliveryResult> {
     const urlCheck = validateDestinationUrl(req.destinationUrl);

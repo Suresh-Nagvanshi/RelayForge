@@ -6,6 +6,28 @@
   "triggers": {
     "crons": ["* * * * *"]
   },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "relayforge-db",
+      "database_id": "39486370-4421-48c0-9759-18ecf1a0dfaf"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "WEBHOOK_QUEUE",
+        "queue": "relayforge-webhooks"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "relayforge-webhooks",
+        "max_batch_size": 10,
+        "max_retries": 3
+      }
+    ]
+  },
   "durable_objects": {
     "bindings": [
       {
